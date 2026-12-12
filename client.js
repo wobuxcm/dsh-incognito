@@ -389,6 +389,9 @@ window.__ModuleLoader__.load({
       executeRef.current = execute
       const sessionIdRef = React.useRef(sessionId)
       sessionIdRef.current = sessionId
+      const statusInFlightRef = React.useRef(false)
+      const suppressEventsUntilRef = React.useRef(0)
+      const lastPassiveSyncRef = React.useRef(0)
 
       const applyHostStatus = React.useCallback(
         (text, forSessionId = sessionIdRef.current, { forceMode = false } = {}) => {
@@ -431,6 +434,12 @@ window.__ModuleLoader__.load({
       const fetchHostStatus = React.useCallback(
         (forSessionId = sessionIdRef.current, opts) => {
           if (!forSessionId || typeof executeRef.current !== 'function') return Promise.resolve(null)
+          if (opts?.passive && (statusInFlightRef.current || Date.now() < suppressEventsUntilRef.current)) {
+            return Promise.resolve(null)
+          }
+          statusInFlightRef.current = true
+          // Suppress echo session/entry & session/updated events caused by executing `/incognito status json`.
+          suppressEventsUntilRef.current = Date.now() + 1800
           return Promise.resolve(executeRef.current('/incognito status json'))
             .then(res => {
               if (res?.ok && res.value?.kind === 'success') {
@@ -439,6 +448,10 @@ window.__ModuleLoader__.load({
               return null
             })
             .catch(() => null)
+            .finally(() => {
+              statusInFlightRef.current = false
+              suppressEventsUntilRef.current = Date.now() + 1800
+            })
         },
         [applyHostStatus],
       )
@@ -469,19 +482,36 @@ window.__ModuleLoader__.load({
         fetchHostStatus(sessionId)
       }, [open, sessionId, fetchHostStatus])
 
-      // Refresh on window focus, visibilitychange, and host-pushed session message updates
+      // Refresh on window focus, visibilitychange, and host-pushed session message updates (debounced & echo-suppressed)
       React.useEffect(() => {
         if (!sessionId) return
+        let passiveTimer = null
         const sync = () => {
           if (sessionIdRef.current === sessionId) fetchHostStatus(sessionId)
+        }
+        const syncPassive = () => {
+          if (sessionIdRef.current !== sessionId) return
+          const now = Date.now()
+          if (statusInFlightRef.current || now < suppressEventsUntilRef.current) return
+          if (now - lastPassiveSyncRef.current < 3000) return
+          if (passiveTimer !== null) clearTimeout(passiveTimer)
+          passiveTimer = setTimeout(() => {
+            passiveTimer = null
+            if (sessionIdRef.current !== sessionId) return
+            const t = Date.now()
+            if (statusInFlightRef.current || t < suppressEventsUntilRef.current) return
+            lastPassiveSyncRef.current = t
+            fetchHostStatus(sessionId, { passive: true })
+          }, 500)
         }
         const onVisibility = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'visible') sync()
         }
         window.addEventListener('focus', sync)
         if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-        const unsubscribe = typeof subscribeUpdates === 'function' ? subscribeUpdates(sessionId, sync) : null
+        const unsubscribe = typeof subscribeUpdates === 'function' ? subscribeUpdates(sessionId, syncPassive) : null
         return () => {
+          if (passiveTimer !== null) clearTimeout(passiveTimer)
           window.removeEventListener('focus', sync)
           if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
           if (typeof unsubscribe === 'function') unsubscribe()
@@ -752,7 +782,7 @@ window.__ModuleLoader__.load({
                 { className: 'dsh-incog-rows' },
                 switchRow('injectMemory', '带入历史记忆', '关闭时不注入旧记忆并拦截检索工具'),
                 switchRow('writeMemory', '写入共享记忆', '关闭时不上报 3111 并拦截写入工具'),
-                switchRow('burnAfterRead', '阅后即焚', '开启时退出或关闭会话自动删本地记录'),
+                switchRow('burnAfterRead', '阅后即焚', '开启时关闭/退出将永久删除整场会话（含开启前历史）'),
               ),
               h(
                 'div',

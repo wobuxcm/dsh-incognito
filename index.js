@@ -13,8 +13,9 @@
  * @module dsh-incognito
  */
 
+import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { appendFile, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 import * as zlib from 'node:zlib'
@@ -224,7 +225,21 @@ function syncRegistryConfig(cfg) {
 }
 
 let processBootTime = Date.now()
+let processBootId = randomUUID()
 let hydrateWarning = null
+
+function isOwnerAlive(ownerPid, ownerBootId) {
+  if (typeof ownerPid !== 'number' || !Number.isInteger(ownerPid) || ownerPid <= 0) return false
+  if (ownerPid === process.pid) {
+    return typeof ownerBootId === 'string' && ownerBootId === processBootId
+  }
+  try {
+    process.kill(ownerPid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
 
 function formatHydrateWarning(warn = hydrateWarning) {
   if (!warn) return ''
@@ -242,11 +257,76 @@ const pendingBurns = new Map()
 const retryTimers = new Map()
 const pendingSpoolPurges = new Map()
 const spoolRetryTimers = new Map()
+const dirtySessions = new Map()
+const deletedSessions = new Map()
+const dirtyPendingBurns = new Map()
+const deletedPendingBurns = new Map()
+const dirtySpoolPurges = new Map()
+const deletedSpoolPurges = new Map()
 const MAX_BURN_RETRIES = 6
 const BASE_BURN_RETRY_MS = 30_000
 const MAX_SPOOL_RETRIES = 6
 const BASE_SPOOL_RETRY_MS = 1_500
+const STATE_LOCK_STALE_MS = 15_000
+const STATE_LOCK_TIMEOUT_MS = 2_000
 let stateWriteChain = Promise.resolve()
+
+function setOwnedSession(id, entry) {
+  const now = Date.now()
+  const stamped = {
+    ...entry,
+    ownerPid: process.pid,
+    ownerBootId: processBootId,
+    updatedAt: now,
+  }
+  registry().map.set(id, stamped)
+  dirtySessions.set(id, now)
+  deletedSessions.delete(id)
+  return stamped
+}
+
+function removeSessionState(id) {
+  const now = Date.now()
+  registry().map.delete(id)
+  dirtySessions.delete(id)
+  deletedSessions.set(id, now)
+}
+
+function setOwnedPendingBurn(id, record) {
+  const now = Date.now()
+  const stamped = {
+    ...record,
+    id,
+    ownerPid: process.pid,
+    ownerBootId: processBootId,
+    updatedAt: now,
+  }
+  pendingBurns.set(id, stamped)
+  dirtyPendingBurns.set(id, now)
+  deletedPendingBurns.delete(id)
+  return stamped
+}
+
+function removePendingBurnState(id) {
+  const now = Date.now()
+  pendingBurns.delete(id)
+  dirtyPendingBurns.delete(id)
+  deletedPendingBurns.set(id, now)
+}
+
+function setOwnedSpoolPurge(id) {
+  const now = Date.now()
+  pendingSpoolPurges.set(id, now)
+  dirtySpoolPurges.set(id, now)
+  deletedSpoolPurges.delete(id)
+}
+
+function removeSpoolPurgeState(id) {
+  const now = Date.now()
+  pendingSpoolPurges.delete(id)
+  dirtySpoolPurges.delete(id)
+  deletedSpoolPurges.set(id, now)
+}
 
 function clearRetryTimer(id) {
   const timer = retryTimers.get(id)
@@ -302,7 +382,7 @@ async function retryPendingSpoolPurge(id, attempt = 0) {
   if (!id || !pendingSpoolPurges.has(id)) return
   const result = await purgeSessionSpool(id, { scheduleOnLock: false }).catch(() => ({ purged: 0, skippedLocked: 1 }))
   if (result.skippedLocked === 0) {
-    pendingSpoolPurges.delete(id)
+    removeSpoolPurgeState(id)
     clearSpoolRetryTimer(id)
     await persistRuntimeState()
     await audit(`spool-purge-retry session=${id} attempt=${attempt} ok=true purged=${result.purged}`)
@@ -328,40 +408,178 @@ async function atomicWriteJson(target, payload) {
   }
 }
 
-function serializeRegistryState() {
-  const sessions = {}
-  for (const [id, entry] of registry().map.entries()) {
-    if (!entry || typeof entry !== 'object') continue
-    const serialized = {
-      injectMemory: Boolean(entry.injectMemory),
-      writeMemory: Boolean(entry.writeMemory),
-      burnAfterRead: Boolean(entry.burnAfterRead),
-      since: typeof entry.since === 'number' ? entry.since : Date.now(),
+const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function withStateLock(target, fn) {
+  const lockPath = `${target}.lock`
+  await mkdir(dirname(target), { recursive: true }).catch(() => {})
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  let acquired = false
+  while (Date.now() <= deadline) {
+    try {
+      const handle = await open(lockPath, 'wx')
+      try {
+        await handle.writeFile(`${process.pid}:${processBootId}:${Date.now()}\n`, 'utf8')
+      } finally {
+        await handle.close()
+      }
+      acquired = true
+      break
+    } catch (error) {
+      if (error?.code !== 'EEXIST') break
+      let stale = false
+      try {
+        const st = await stat(lockPath)
+        if (Date.now() - st.mtimeMs > STATE_LOCK_STALE_MS) {
+          stale = true
+        } else {
+          const content = await readFile(lockPath, 'utf8')
+          const [pidStr, bootStr] = content.trim().split(':')
+          const lockPid = Number.parseInt(pidStr, 10)
+          if (Number.isFinite(lockPid) && !isOwnerAlive(lockPid, bootStr)) stale = true
+        }
+      } catch {
+        /* lock may have been released concurrently */
+      }
+      if (stale) {
+        await unlink(lockPath).catch(() => {})
+        continue
+      }
+      await waitMs(25)
     }
-    if (typeof entry.archivedAt === 'number') serialized.archivedAt = entry.archivedAt
-    sessions[id] = serialized
   }
-  const pending = {}
-  for (const [id, record] of pendingBurns.entries()) {
-    if (!record || typeof record !== 'object') continue
-    pending[id] = {
-      id,
-      directory: record.directory,
-      reason: record.reason,
-      since: record.since,
+  try {
+    return await fn(acquired)
+  } finally {
+    if (acquired) await unlink(lockPath).catch(() => {})
+  }
+}
+
+function serializeSessionEntry(entry) {
+  const serialized = {
+    injectMemory: Boolean(entry.injectMemory),
+    writeMemory: Boolean(entry.writeMemory),
+    burnAfterRead: Boolean(entry.burnAfterRead),
+    since: typeof entry.since === 'number' ? entry.since : Date.now(),
+    ownerPid: typeof entry.ownerPid === 'number' ? entry.ownerPid : process.pid,
+    ownerBootId: typeof entry.ownerBootId === 'string' ? entry.ownerBootId : processBootId,
+    updatedAt: typeof entry.updatedAt === 'number' ? entry.updatedAt : Date.now(),
+  }
+  if (typeof entry.archivedAt === 'number') serialized.archivedAt = entry.archivedAt
+  if (typeof entry.inheritedFrom === 'string' && entry.inheritedFrom) serialized.inheritedFrom = entry.inheritedFrom
+  return serialized
+}
+
+function serializePendingBurnRecord(id, record) {
+  return {
+    id,
+    directory: record.directory,
+    reason: record.reason,
+    since: record.since,
+    ownerPid: typeof record.ownerPid === 'number' ? record.ownerPid : process.pid,
+    ownerBootId: typeof record.ownerBootId === 'string' ? record.ownerBootId : processBootId,
+    updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : Date.now(),
+  }
+}
+
+async function mergeAndPersistRuntimeState(target) {
+  const dirtySessSnap = new Map(dirtySessions)
+  const delSessSnap = new Map(deletedSessions)
+  const dirtyBurnSnap = new Map(dirtyPendingBurns)
+  const delBurnSnap = new Map(deletedPendingBurns)
+  const dirtySpoolSnap = new Map(dirtySpoolPurges)
+  const delSpoolSnap = new Map(deletedSpoolPurges)
+
+  const ok = await withStateLock(target, async () => {
+    let disk = null
+    try {
+      const raw = JSON.parse(await readFile(target, 'utf8'))
+      if (raw && typeof raw === 'object' && !Array.isArray(raw)) disk = raw
+    } catch {
+      /* ENOENT or corrupt (already backed up on hydrate) */
+    }
+
+    const sessions = disk?.sessions && typeof disk.sessions === 'object' && !Array.isArray(disk.sessions)
+      ? { ...disk.sessions }
+      : {}
+    for (const [id, delAt] of delSessSnap.entries()) {
+      const existing = sessions[id]
+      if (!existing || (existing.updatedAt ?? 0) <= delAt || existing.ownerBootId === processBootId) {
+        delete sessions[id]
+      }
+    }
+    for (const id of dirtySessSnap.keys()) {
+      const entry = registry().map.get(id)
+      if (entry && typeof entry === 'object') {
+        sessions[id] = serializeSessionEntry(entry)
+      }
+    }
+
+    const pending = disk?.pendingBurns && typeof disk.pendingBurns === 'object' && !Array.isArray(disk.pendingBurns)
+      ? { ...disk.pendingBurns }
+      : {}
+    for (const [id, delAt] of delBurnSnap.entries()) {
+      const existing = pending[id]
+      if (!existing || (existing.updatedAt ?? 0) <= delAt || existing.ownerBootId === processBootId) {
+        delete pending[id]
+      }
+    }
+    for (const id of dirtyBurnSnap.keys()) {
+      const record = pendingBurns.get(id)
+      if (record && typeof record === 'object') {
+        pending[id] = serializePendingBurnRecord(id, record)
+      }
+    }
+
+    const spoolPending = disk?.pendingSpoolPurges && typeof disk.pendingSpoolPurges === 'object' && !Array.isArray(disk.pendingSpoolPurges)
+      ? { ...disk.pendingSpoolPurges }
+      : {}
+    for (const [id, delAt] of delSpoolSnap.entries()) {
+      const existing = spoolPending[id]
+      if (existing === undefined || (typeof existing === 'number' ? existing : 0) <= delAt) {
+        delete spoolPending[id]
+      }
+    }
+    for (const id of dirtySpoolSnap.keys()) {
+      const since = pendingSpoolPurges.get(id)
+      if (since !== undefined) spoolPending[id] = typeof since === 'number' ? since : Date.now()
+    }
+
+    return atomicWriteJson(target, {
+      version: 1,
+      sessions,
+      pendingBurns: pending,
+      pendingSpoolPurges: spoolPending,
+    })
+  })
+
+  if (ok) {
+    for (const [id, ts] of dirtySessSnap.entries()) {
+      if (dirtySessions.get(id) === ts) dirtySessions.delete(id)
+    }
+    for (const [id, ts] of delSessSnap.entries()) {
+      if (deletedSessions.get(id) === ts) deletedSessions.delete(id)
+    }
+    for (const [id, ts] of dirtyBurnSnap.entries()) {
+      if (dirtyPendingBurns.get(id) === ts) dirtyPendingBurns.delete(id)
+    }
+    for (const [id, ts] of delBurnSnap.entries()) {
+      if (deletedPendingBurns.get(id) === ts) deletedPendingBurns.delete(id)
+    }
+    for (const [id, ts] of dirtySpoolSnap.entries()) {
+      if (dirtySpoolPurges.get(id) === ts) dirtySpoolPurges.delete(id)
+    }
+    for (const [id, ts] of delSpoolSnap.entries()) {
+      if (deletedSpoolPurges.get(id) === ts) deletedSpoolPurges.delete(id)
     }
   }
-  const spoolPending = {}
-  for (const [id, since] of pendingSpoolPurges.entries()) {
-    spoolPending[id] = typeof since === 'number' ? since : Date.now()
-  }
-  return { version: 1, sessions, pendingBurns: pending, pendingSpoolPurges: spoolPending }
+  return ok
 }
 
 function persistRuntimeState() {
   const target = sessionsStatePath()
   stateWriteChain = stateWriteChain
-    .then(() => atomicWriteJson(target, serializeRegistryState()))
+    .then(() => mergeAndPersistRuntimeState(target))
     .catch(() => false)
   return stateWriteChain
 }
@@ -414,11 +632,20 @@ async function hydrateRuntimeState(ctx) {
   if (parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)) {
     for (const [id, raw] of Object.entries(parsed.sessions)) {
       if (!raw || typeof raw !== 'object' || map.has(id)) continue
+      const ownerAlive = isOwnerAlive(raw.ownerPid, raw.ownerBootId)
       const restored = {
         ...coerceMode(raw),
         since: typeof raw.since === 'number' ? raw.since : Date.now(),
+        ownerPid: typeof raw.ownerPid === 'number' ? raw.ownerPid : undefined,
+        ownerBootId: typeof raw.ownerBootId === 'string' ? raw.ownerBootId : undefined,
+        updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : undefined,
       }
       if (typeof raw.archivedAt === 'number') restored.archivedAt = raw.archivedAt
+      if (typeof raw.inheritedFrom === 'string') restored.inheritedFrom = raw.inheritedFrom
+      // If another live process owns an active burn=on session, do NOT touch or reap it!
+      if (restored.burnAfterRead === true && ownerAlive) {
+        continue
+      }
       map.set(id, restored)
       if (restored.burnAfterRead === true) startupBurnIds.push(id)
     }
@@ -434,6 +661,7 @@ async function hydrateRuntimeState(ctx) {
   if (parsed.pendingBurns && typeof parsed.pendingBurns === 'object' && !Array.isArray(parsed.pendingBurns)) {
     for (const [id, record] of Object.entries(parsed.pendingBurns)) {
       if (!record || typeof record !== 'object') continue
+      if (isOwnerAlive(record.ownerPid, record.ownerBootId)) continue
       pendingBurns.set(id, record)
       await retryPendingBurn(ctx, id, record, 0).catch(() => {})
     }
@@ -563,7 +791,7 @@ async function logPathOf(ctx, id) {  const persistence = service(ctx, 'sessionPe
 
 /** All 8 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
 const HOOK_MARKERS = [
-  '// [dsh-incognito] Shared per-session switch state',
+  '// [dsh-incognito] Shared per-session switch state (burned-aware)',
   '// [dsh-incognito] Runtime handshake',
   '// [dsh-incognito] Memory-write-off sessions report nothing',
   '// [dsh-incognito] A memory-write-off session never registers',
@@ -781,9 +1009,61 @@ async function burn(ctx, id, reason) {
   return task
 }
 
+async function executeBurnDeletion(ctx, id, directory, cache) {
+  registry().burned.add(id)
+  const removed = []
+  const problems = []
+  const residuals = []
+
+  const dirPresent = await pathStillExists(directory)
+  const attResult = dirPresent
+    ? await cleanupOrphanAttachments(directory).catch(() => ({ removed: 0, failed: 0, skipped: true, reason: 'error' }))
+    : { removed: 0, failed: 0, skipped: false }
+  const spoolResult = await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
+  await cleanupQueryIndex(ctx, id).catch(() => false)
+
+  try {
+    await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 180 })
+    if (await pathStillExists(directory)) {
+      problems.push('会话目录仍被占用，已安排后台重试')
+    } else {
+      removed.push('session-dir')
+    }
+  } catch (error) {
+    problems.push(`会话目录删除失败：${String(error?.code ?? error?.message ?? error)}`)
+  }
+
+  try {
+    await rm(cache, { force: true, maxRetries: 6, retryDelay: 180 })
+    if (await pathStillExists(cache)) {
+      problems.push('投影缓存仍被占用，已安排后台重试')
+    } else {
+      removed.push('projcache')
+    }
+  } catch (error) {
+    problems.push(`投影缓存删除失败：${String(error?.code ?? error?.message ?? error)}`)
+  }
+
+  if (attResult.removed > 0) removed.push(`attachments:${attResult.removed}`)
+  if (spoolResult.purged > 0) removed.push(`spool:${spoolResult.purged}`)
+  if (attResult.skipped) {
+    residuals.push(`附件缓存未清理（原因：${attResult.reason ?? 'unknown'}）`)
+  }
+  if (attResult.failed > 0) {
+    residuals.push(`有 ${attResult.failed} 个孤立附件删除失败`)
+  }
+  if (spoolResult.skippedLocked > 0) {
+    residuals.push(`有 ${spoolResult.skippedLocked} 个 spool 待发文件因被锁定暂未清理（已安排稍后重试并拦截上报）`)
+  }
+
+  const ok = problems.length === 0
+  const partial = ok && residuals.length > 0
+  return { ok, partial, removed, residuals, problems }
+}
+
 async function retryPendingBurn(ctx, id, record, attempt = 0) {
   if (!record || record.id !== id || typeof record.directory !== 'string' || !record.directory) {
-    pendingBurns.delete(id)
+    removePendingBurnState(id)
     clearRetryTimer(id)
     await persistRuntimeState()
     await audit(`burn-retry session=${id} ok=false problem=invalid-or-mismatched-record`)
@@ -791,7 +1071,7 @@ async function retryPendingBurn(ctx, id, record, attempt = 0) {
   }
   // If user subsequently switched this session to burnAfterRead=false, cancel pending burn immediately.
   if (entryFor(id)?.burnAfterRead === false) {
-    pendingBurns.delete(id)
+    removePendingBurnState(id)
     clearRetryTimer(id)
     await persistRuntimeState()
     await audit(`burn-retry session=${id} ok=false cancelled=burn-disabled`)
@@ -799,37 +1079,28 @@ async function retryPendingBurn(ctx, id, record, attempt = 0) {
   }
   const problem = await sessionDirProblem(record.directory, id)
   if (problem) {
-    pendingBurns.delete(id)
+    removePendingBurnState(id)
     clearRetryTimer(id)
     await persistRuntimeState()
     await audit(`burn-retry session=${id} ok=false problem=${problem}`)
     return
   }
-  const problems = []
-  try {
-    await rm(record.directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 })
-    if (await pathStillExists(record.directory)) problems.push('session-dir-still-exists')
-  } catch (error) {
-    problems.push(`session-dir:${String(error?.code ?? error?.message ?? error)}`)
-  }
   // Always compute projcache path from validated session id; never trust persisted record.cache.
   const cache = projCachePath(id)
-  try {
-    await rm(cache, { force: true, maxRetries: 6, retryDelay: 200 })
-    if (await pathStillExists(cache)) problems.push('projcache-still-exists')
-  } catch (error) {
-    problems.push(`projcache:${String(error?.code ?? error?.message ?? error)}`)
-  }
-  const ok = problems.length === 0
-  if (ok) {
-    pendingBurns.delete(id)
+  const outcome = await executeBurnDeletion(ctx, id, record.directory, cache)
+  if (outcome.ok) {
+    removePendingBurnState(id)
     clearRetryTimer(id)
-    if (entryFor(id)?.burnAfterRead === true) registry().map.delete(id)
+    if (entryFor(id)?.burnAfterRead === true) removeSessionState(id)
     await persistRuntimeState()
   } else {
+    setOwnedPendingBurn(id, { ...record, directory: record.directory, reason: record.reason ?? 'startup', since: record.since ?? Date.now() })
+    await persistRuntimeState()
     schedulePendingBurnRetry(ctx, id, attempt)
   }
-  await audit(`burn-retry session=${id} reason=${record.reason ?? 'startup'} attempt=${attempt} ok=${ok} problems=${JSON.stringify(problems)}`)
+  await audit(
+    `burn-retry session=${id} reason=${record.reason ?? 'startup'} attempt=${attempt} ok=${outcome.ok} partial=${outcome.partial} removed=${JSON.stringify(outcome.removed)} residuals=${JSON.stringify(outcome.residuals)} problems=${JSON.stringify(outcome.problems)}`,
+  )
 }
 
 async function findSessionDirOnDisk(id) {
@@ -950,7 +1221,7 @@ async function purgeSessionSpool(id, options = {}) {
   }
   if (skippedLocked > 0 && scheduleOnLock) {
     registry().burned.add(id)
-    pendingSpoolPurges.set(id, Date.now())
+    setOwnedSpoolPurge(id)
     await persistRuntimeState()
     scheduleSpoolPurgeRetry(id, 0)
   }
@@ -1186,13 +1457,53 @@ async function cleanupOrphanAttachments(targetSessionDir) {
 
 const AUTO_ENABLE_FRESH_WINDOW_MS = 15_000
 
+function parentSessionIdOf(session) {
+  if (!session || typeof session !== 'object') return undefined
+  const candidates = [
+    session.parentSessionId,
+    session.parentId,
+    session.rootSessionId,
+    session.delegation?.parentSessionId,
+    session.header?.parentSessionId,
+    session.header?.parentId,
+    session.header?.rootSessionId,
+    session.header?.delegation?.parentSessionId,
+  ]
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand && cand !== session.id) return cand
+  }
+  return undefined
+}
+
 /**
  * Inspect whether `id` already corresponds to a persisted/historical session on disk.
  * Fail-safe: returns true whenever an existing directory cannot be proven brand-new.
  */
 function isLikelyExistingSessionOnDiskSync(id) {
   const now = Date.now()
-  if (existsSync(projCachePath(id))) return true
+  const cacheFile = projCachePath(id)
+  if (existsSync(cacheFile)) {
+    try {
+      const cst = statSync(cacheFile)
+      if (cst.mtimeMs < processBootTime - 5000 || now - cst.mtimeMs > AUTO_ENABLE_FRESH_WINDOW_MS) {
+        return true
+      }
+      if (cst.size > 512) return true
+      const rawCache = readFileSync(cacheFile, 'utf8').trim()
+      if (rawCache && rawCache !== '{}') {
+        const parsed = JSON.parse(rawCache)
+        const hasHistory =
+          (Array.isArray(parsed?.messages) && parsed.messages.length > 0) ||
+          (Array.isArray(parsed?.events) && parsed.events.length > 0) ||
+          (typeof parsed?.eventCount === 'number' && parsed.eventCount > 0) ||
+          (typeof parsed?.seq === 'number' && parsed.seq > 0) ||
+          (typeof parsed?.createdAt === 'number' && (parsed.createdAt < processBootTime - 5000 || now - parsed.createdAt > AUTO_ENABLE_FRESH_WINDOW_MS))
+        if (hasHistory) return true
+      }
+    } catch {
+      return true
+    }
+  }
   const dir = findSessionDirOnDiskSync(id)
   if (!dir) return false
   try {
@@ -1246,15 +1557,44 @@ function isLikelyExistingSessionOnDiskSync(id) {
 }
 
 /**
- * Synchronously auto-enable incognito ONLY for genuinely brand-new sessions.
- * Refuses any resumed/existing session so `auto=on` can never mark an old session for burn.
+ * Synchronously handle session creation:
+ * 1. Child/subagent sessions inherit incognito switches from an incognito (or burned) parent session.
+ * 2. When `autoEnableNewSessions` is on, auto-enable ONLY genuinely brand-new sessions (never resumed old ones).
  */
 function maybeAutoEnable(session) {
   const reg = registry()
-  if (reg.autoEnable !== true) return false
   const id = session?.id
   if (typeof id !== 'string' || !SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) return false
   if (reg.map.has(id)) return false
+
+  const parentId = parentSessionIdOf(session)
+  if (parentId) {
+    const parentEntry = entryFor(parentId)
+    if (parentEntry) {
+      setOwnedSession(id, {
+        injectMemory: Boolean(parentEntry.injectMemory),
+        writeMemory: Boolean(parentEntry.writeMemory),
+        burnAfterRead: Boolean(parentEntry.burnAfterRead),
+        since: Date.now(),
+        inheritedFrom: parentId,
+      })
+      persistRuntimeState().catch(() => {})
+      return true
+    }
+    if (reg.burned.has(parentId)) {
+      setOwnedSession(id, {
+        injectMemory: false,
+        writeMemory: false,
+        burnAfterRead: true,
+        since: Date.now(),
+        inheritedFrom: parentId,
+      })
+      persistRuntimeState().catch(() => {})
+      return true
+    }
+  }
+
+  if (reg.autoEnable !== true) return false
   if (session?.isResumed === true || session?.restored === true) return false
   if (Array.isArray(session?.events) && session.events.length > 0) return false
   if (typeof session?.sequence === 'number' && session.sequence > 0) return false
@@ -1268,7 +1608,7 @@ function maybeAutoEnable(session) {
   }
   if (isLikelyExistingSessionOnDiskSync(id)) return false
   const mode = coerceMode(reg.defaultMode)
-  reg.map.set(id, {
+  setOwnedSession(id, {
     ...mode,
     since: Date.now(),
   })
@@ -1326,68 +1666,26 @@ async function burnOnce(ctx, id, reason) {
 
   registry().burned.add(id)
   const cache = projCachePath(id)
-  pendingBurns.set(id, { id, directory, reason, since: Date.now() })
+  setOwnedPendingBurn(id, { directory, reason, since: Date.now() })
   await persistRuntimeState()
 
   await archiveQuietly(ctx, id)
 
   // Re-verify the exact entry reference after async waits (guards against concurrent re-enable / burn=off).
   if (entryFor(id) !== entry || entry.burnAfterRead !== true) {
-    pendingBurns.delete(id)
+    removePendingBurnState(id)
     clearRetryTimer(id)
     await persistRuntimeState()
     await audit(`burn session=${id} reason=${reason} ok=false cancelled=state-changed`)
     return { ok: false, cancelled: true, message: '会话状态已变更，已取消焚毁。' }
   }
 
-  const removed = []
-  const problems = []
-  const residuals = []
-  const attResult = await cleanupOrphanAttachments(directory).catch(() => ({ removed: 0, failed: 0, skipped: true, reason: 'error' }))
-  const spoolResult = await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
-  await cleanupQueryIndex(ctx, id).catch(() => false)
-
-  try {
-    await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 180 })
-    if (await pathStillExists(directory)) {
-      problems.push('会话目录仍被占用，已安排后台重试')
-    } else {
-      removed.push('session-dir')
-    }
-  } catch (error) {
-    problems.push(`会话目录删除失败：${String(error?.code ?? error?.message ?? error)}`)
-  }
-
-  try {
-    await rm(cache, { force: true, maxRetries: 6, retryDelay: 180 })
-    if (await pathStillExists(cache)) {
-      problems.push('投影缓存仍被占用，已安排后台重试')
-    } else {
-      removed.push('projcache')
-    }
-  } catch (error) {
-    problems.push(`投影缓存删除失败：${String(error?.code ?? error?.message ?? error)}`)
-  }
-
-  if (attResult.removed > 0) removed.push(`attachments:${attResult.removed}`)
-  if (spoolResult.purged > 0) removed.push(`spool:${spoolResult.purged}`)
-  if (attResult.skipped) {
-    residuals.push(`附件缓存未清理（原因：${attResult.reason ?? 'unknown'}）`)
-  }
-  if (attResult.failed > 0) {
-    residuals.push(`有 ${attResult.failed} 个孤立附件删除失败`)
-  }
-  if (spoolResult.skippedLocked > 0) {
-    residuals.push(`有 ${spoolResult.skippedLocked} 个 spool 待发文件因被锁定暂未清理（已安排稍后重试并拦截上报）`)
-  }
-
-  const ok = problems.length === 0
-  const partial = ok && residuals.length > 0
+  const { ok, partial, removed, residuals, problems } = await executeBurnDeletion(ctx, id, directory, cache)
   if (ok) {
-    pendingBurns.delete(id)
+    removePendingBurnState(id)
     clearRetryTimer(id)
     if (registry().map.get(id) === entry) {
-      registry().map.delete(id)
+      removeSessionState(id)
     }
     await persistRuntimeState()
   } else {
@@ -1426,7 +1724,7 @@ async function reapStartupBurn(ctx, id, entry) {
     await rm(cache, { force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {})
     await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
     if (registry().map.get(id) === entry) {
-      registry().map.delete(id)
+      removeSessionState(id)
       await persistRuntimeState()
     }
     await audit(`burn-startup-reap session=${id} ok=true dirMissing=true`)
@@ -1514,7 +1812,8 @@ async function enable(ctx, invocation, mode, note) {
   const id = session?.id
   if (!id) return { kind: 'error', text: '当前没有活动会话，无法开启无痕模式。' }
   const logPath = await logPathOf(ctx, id)
-  registry().map.set(id, {
+  registry().burned.delete(id)
+  setOwnedSession(id, {
     injectMemory: mode.injectMemory,
     writeMemory: mode.writeMemory,
     burnAfterRead: mode.burnAfterRead,
@@ -1523,7 +1822,7 @@ async function enable(ctx, invocation, mode, note) {
     logPath,
   })
   if (!mode.burnAfterRead) {
-    pendingBurns.delete(id)
+    removePendingBurnState(id)
     clearRetryTimer(id)
   }
   const statePersisted = await persistRuntimeState()
@@ -1537,6 +1836,14 @@ async function enable(ctx, invocation, mode, note) {
   if (note) lines.push(note)
   const hydrateNote = consumeCommandHydrateWarning()
   if (hydrateNote) lines.push(hydrateNote)
+  if (mode.burnAfterRead) {
+    const hasPriorHistory = Boolean(logPath) || isLikelyExistingSessionOnDiskSync(id)
+    if (hasPriorHistory) {
+      lines.push('注意：本会话已开启阅后即焚——直接关闭/释放会话、归档或执行 /incognito off confirm 时，将永久删除整场会话目录（包含开启无痕前的全部历史记录）。如需保留历史请立即改为 /incognito on burn=off。')
+    } else {
+      lines.push('提示：阅后即焚已开启，关闭/释放会话或归档时将自动永久删除本会话全部本地记录（如需保留请用 /incognito on burn=off）。')
+    }
+  }
   if (!statePersisted) {
     lines.push('警告：无痕状态写入 sessions.json 失败，重启 DSH 后状态将丢失。')
   }
@@ -1601,7 +1908,7 @@ async function disable(ctx, invocation, tokens = []) {
   }
 
   if (modeTokens.length > 0 && entry.burnAfterRead !== effectiveBurn) {
-    entry.burnAfterRead = effectiveBurn
+    setOwnedSession(id, { ...entry, burnAfterRead: effectiveBurn })
     await persistRuntimeState()
   }
 
@@ -1620,8 +1927,8 @@ async function disable(ctx, invocation, tokens = []) {
       text: `已退出无痕，但${result.message}\n本会话仍登记为待焚毁，可用 /incognito burn now 重试。`,
     }
   }
-  registry().map.delete(id)
-  pendingBurns.delete(id)
+  removeSessionState(id)
+  removePendingBurnState(id)
   clearRetryTimer(id)
   await persistRuntimeState()
   await audit(`off session=${id} burn=off`)
@@ -1722,7 +2029,7 @@ async function burnCommand(ctx, invocation, tokens) {
   const force = tokens.some(token => ['now', '立即', '强制'].includes(token.toLowerCase()))
   if (!force) {
     const entry = entryFor(id) ?? { injectMemory: true, writeMemory: true, burnAfterRead: true }
-    registry().map.set(id, {
+    setOwnedSession(id, {
       ...entry,
       burnAfterRead: true,
       since: entry.since ?? Date.now(),
@@ -1732,12 +2039,12 @@ async function burnCommand(ctx, invocation, tokens) {
     await persistRuntimeState()
     return {
       kind: 'success',
-      text: '已标记：本会话结束时焚毁本地记录（未改动记忆带入/写入开关）。\n要现在删除请用 /incognito burn now。',
+      text: '已标记：本会话结束时焚毁本地记录（含开启前全部历史，未改动记忆带入/写入开关）。\n要现在删除请用 /incognito burn now。',
     }
   }
   const entry = entryFor(id)
   if (!entry) {
-    registry().map.set(id, {
+    setOwnedSession(id, {
       injectMemory: true,
       writeMemory: true,
       burnAfterRead: true,
@@ -1866,33 +2173,16 @@ async function handle(ctx, invocation) {
 
 export function apply(ctx) {
   processBootTime = Date.now()
+  processBootId = randomUUID()
   const reg = registry()
   // Prime config & maybeAutoEnable synchronously so `dsh.mjs` can consult them on tick 0.
   syncRegistryConfig(readConfigSync())
   reg.maybeAutoEnable = maybeAutoEnable
+  reg.onSessionCreated = maybeAutoEnable
   const ready = hydrateRuntimeState(ctx).catch(() => {})
 
-  ctx.effect(
-    () => async () => {
-      const burnTargets = []
-      for (const [id, entry] of registry().map.entries()) {
-        if (entry?.burnAfterRead === true && !burning.has(id)) {
-          burnTargets.push(id)
-        }
-      }
-      if (burnTargets.length > 0) {
-        await Promise.allSettled(
-          burnTargets.map(id =>
-            burn(ctx, id, 'shutdown').catch(error =>
-              audit(`burn session=${id} reason=shutdown ok=false error=${String(error?.message ?? error)}`),
-            ),
-          ),
-        )
-      }
-      clearAllRetryTimers()
-    },
-    'incognito shutdown & retry timers',
-  )
+  // Only clear timers on plugin dispose — never burn active sessions on plugin reload/disable/update!
+  ctx.effect(() => () => clearAllRetryTimers(), 'incognito retry timers')
 
   ctx.effect(
     () =>
@@ -1905,17 +2195,28 @@ export function apply(ctx) {
     'incognito command',
   )
 
-  // Auto-enable incognito ONLY on genuinely new sessions when `autoEnableNewSessions` is on.
+  // Auto-enable incognito on genuinely new sessions or inherit from incognito parent sessions.
   ctx.on('session/created', async session => {
     await ready
     maybeAutoEnable(session)
   }, { global: true })
 
   // Hard layer: refuse the memory tools the active switches disable (bare or MCP-prefixed).
+  // Also enforces restrictions on burned sessions and child sessions of incognito parents.
   ctx.on('tools/pre-execute', async (exec, next) => {
     await ready
-    const id = exec?.agent?.session?.id
-    const entry = entryFor(id)
+    const session = exec?.agent?.session
+    const id = session?.id
+    let entry = entryFor(id)
+    if (!entry && id && registry().burned.has(id)) {
+      entry = { injectMemory: false, writeMemory: false, burnAfterRead: true }
+    }
+    if (!entry) {
+      const parentId = parentSessionIdOf(session)
+      if (parentId) {
+        entry = entryFor(parentId) ?? (registry().burned.has(parentId) ? { injectMemory: false, writeMemory: false, burnAfterRead: true } : undefined)
+      }
+    }
     if (!entry) return next()
     const reason = isMemoryToolDenied(entry, exec.name, exec.input ?? exec.args ?? exec.arguments ?? exec.params)
     if (reason) return { kind: 'deny', reason }
@@ -1926,7 +2227,8 @@ export function apply(ctx) {
   ctx.on('agent/created', async payload => {
     await ready
     const agent = payload?.agent
-    const entry = entryFor(agent?.session?.id)
+    const session = agent?.session
+    const entry = entryFor(session?.id) ?? entryFor(parentSessionIdOf(session))
     if (entry) installHint(ctx, agent, entry)
   }, { global: true })
 
@@ -1959,7 +2261,7 @@ export function apply(ctx) {
         audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`),
       )
     }
-    entry.archivedAt = Date.now()
+    setOwnedSession(id, { ...entry, archivedAt: Date.now() })
     return Promise.all([
       persistRuntimeState(),
       audit(`archived session=${id} burn=off preserved=true`),

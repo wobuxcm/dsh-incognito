@@ -16,7 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -164,9 +164,11 @@ await check('未开启时 status 如实报告', async () => {
   assert.match(result.text, /不在无痕模式/u)
 })
 
-await check('on 使用默认组合 false/false/true', async () => {
+await check('on 使用默认组合 false/false/true，并对已有历史会话明确提醒关闭会删除旧历史', async () => {
   const result = await run('on', ids.a)
   assert.equal(result.kind, 'success', result.text)
+  assert.match(result.text, /关闭\/释放会话.*永久删除.*开启无痕前的全部历史/u, `开启 burn=on 缺少历史删除提醒：${result.text}`)
+  assert.match(result.text, /\/incognito on burn=off/u)
   const entry = registry(ids.a)
   assert.deepEqual(
     { i: entry.injectMemory, w: entry.writeMemory, b: entry.burnAfterRead },
@@ -805,64 +807,246 @@ await check('问题#1 spool 存在 .lock 时跳过重写并明确报告残留，
   }
 })
 
-await check('问题#5 burn=on 进程直接退出后重启自动回收磁盘记录；优雅退出时也自动焚毁', async () => {
-  // Part A: abrupt crash recovery on startup (burn=on reaped, burn=off preserved)
-  const crashRoot = await mkdtemp(join(tmpdir(), 'incognito-crash-reap-'))
+await check('新问题#1&#2 卸载插件不删活跃 burn=on 会话；多进程启动仅回收已退出进程残留，不误删存活进程会话', async () => {
+  const crashRoot = await mkdtemp(join(tmpdir(), 'incognito-multiprocess-'))
   const savedHome = process.env.DSH_HOME
   process.env.DSH_HOME = crashRoot
-  const crashBurnId = 'sess-crash-burn-on'
-  const crashKeepId = 'sess-crash-burn-off'
-  const crashBurnDir = join(crashRoot, 'sessions', PROJECT, crashBurnId)
-  const crashKeepDir = join(crashRoot, 'sessions', PROJECT, crashKeepId)
-  const crashBurnCache = join(crashRoot, 'storages', 'session_projcache', 'sessions', `${crashBurnId}.json`)
-  await mkdir(crashBurnDir, { recursive: true })
-  await mkdir(crashKeepDir, { recursive: true })
-  await mkdir(dirname(crashBurnCache), { recursive: true })
-  await writeFile(join(crashBurnDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"secret":1}\n')))
-  await writeFile(join(crashKeepDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"keep":1}\n')))
-  await writeFile(crashBurnCache, '{}')
+
+  // Spawn a real live helper process so process.kill(liveChild.pid, 0) genuinely returns alive
+  const liveChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore' })
+  const liveBurnId = 'sess-live-other-proc'
+  const deadBurnId = 'sess-dead-other-proc'
+  const keepOffId = 'sess-keep-burn-off'
+  const liveDir = join(crashRoot, 'sessions', PROJECT, liveBurnId)
+  const deadDir = join(crashRoot, 'sessions', PROJECT, deadBurnId)
+  const keepDir = join(crashRoot, 'sessions', PROJECT, keepOffId)
+  const deadCache = join(crashRoot, 'storages', 'session_projcache', 'sessions', `${deadBurnId}.json`)
+  await mkdir(liveDir, { recursive: true })
+  await mkdir(deadDir, { recursive: true })
+  await mkdir(keepDir, { recursive: true })
+  await mkdir(dirname(deadCache), { recursive: true })
+  await writeFile(join(liveDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"live":1}\n')))
+  await writeFile(join(deadDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"dead":1}\n')))
+  await writeFile(join(keepDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"keep":1}\n')))
+  await writeFile(deadCache, '{}')
   await mkdir(join(crashRoot, 'dsh-incognito'), { recursive: true })
   await writeFile(
     join(crashRoot, 'dsh-incognito', 'sessions.json'),
     JSON.stringify({
       version: 1,
       sessions: {
-        [crashBurnId]: { injectMemory: false, writeMemory: false, burnAfterRead: true, since: Date.now() - 5000 },
-        [crashKeepId]: { injectMemory: false, writeMemory: false, burnAfterRead: false, since: Date.now() - 5000 },
+        [liveBurnId]: {
+          injectMemory: false,
+          writeMemory: false,
+          burnAfterRead: true,
+          since: Date.now() - 2000,
+          ownerPid: liveChild.pid,
+          ownerBootId: 'boot-live-proc',
+          updatedAt: Date.now() - 2000,
+        },
+        [deadBurnId]: {
+          injectMemory: false,
+          writeMemory: false,
+          burnAfterRead: true,
+          since: Date.now() - 5000,
+          ownerPid: 999999,
+          ownerBootId: 'boot-dead-proc',
+          updatedAt: Date.now() - 5000,
+        },
+        [keepOffId]: {
+          injectMemory: false,
+          writeMemory: false,
+          burnAfterRead: false,
+          since: Date.now() - 5000,
+          ownerPid: 999999,
+          ownerBootId: 'boot-dead-proc',
+          updatedAt: Date.now() - 5000,
+        },
       },
       pendingBurns: {},
     }),
     'utf8',
   )
-  globalThis.__DSH_INCOGNITO__.map.delete(crashBurnId)
-  globalThis.__DSH_INCOGNITO__.map.delete(crashKeepId)
+  globalThis.__DSH_INCOGNITO__.map.delete(liveBurnId)
+  globalThis.__DSH_INCOGNITO__.map.delete(deadBurnId)
+  globalThis.__DSH_INCOGNITO__.map.delete(keepOffId)
   try {
-    const hostCrash = makeContext(services)
-    plugin.apply(hostCrash.ctx)
-    await sleep(200)
-    assert.equal(existsSync(crashBurnDir), false, '重启后未自动回收上次异常退出残留的 burn=on 会话目录')
-    assert.equal(existsSync(crashBurnCache), false, '重启后未自动回收上次异常退出残留的 burn=on 缓存')
-    assert.equal(existsSync(crashKeepDir), true, '重启回收误删了 burn=off 会话目录')
-    assert.ok(registry(crashKeepId), '重启后 burn=off 会话状态丢失')
+    const hostSecond = makeContext(services)
+    plugin.apply(hostSecond.ctx)
+    await sleep(220)
+    assert.equal(existsSync(liveDir), true, '第二个进程启动误删了存活进程正在使用的 burn=on 会话！')
+    assert.equal(existsSync(deadDir), false, '重启后未自动回收已退出进程残留的 burn=on 会话目录')
+    assert.equal(existsSync(deadCache), false, '重启后未自动回收已退出进程残留的 burn=on 缓存')
+    assert.equal(existsSync(keepDir), true, '重启回收误删了 burn=off 会话目录')
+    assert.ok(registry(keepOffId), '重启后 burn=off 会话状态丢失')
 
-    // Part B: graceful shutdown (ctx.effect dispose) burns active burn=on session
-    const gracefulId = 'sess-graceful-shutdown'
-    const gracefulDir = join(crashRoot, 'sessions', PROJECT, gracefulId)
-    await mkdir(gracefulDir, { recursive: true })
-    await writeFile(join(gracefulDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"graceful":1}\n')))
-    globalThis.__DSH_INCOGNITO__.map.set(gracefulId, {
+    // Unloading/reloading plugin (ctx.effect dispose) must NOT delete active burn=on sessions!
+    const activeReloadId = 'sess-active-during-reload'
+    const activeReloadDir = join(crashRoot, 'sessions', PROJECT, activeReloadId)
+    await mkdir(activeReloadDir, { recursive: true })
+    await writeFile(join(activeReloadDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"reload":1}\n')))
+    globalThis.__DSH_INCOGNITO__.map.set(activeReloadId, {
       injectMemory: false,
       writeMemory: false,
       burnAfterRead: true,
       since: Date.now(),
     })
-    await hostCrash.disposeAll()
-    assert.equal(existsSync(gracefulDir), false, '进程优雅退出时未焚毁活跃的 burn=on 会话')
-    assert.equal(existsSync(crashKeepDir), true, '优雅退出误删了 burn=off 会话')
+    await hostSecond.disposeAll()
+    assert.equal(existsSync(activeReloadDir), true, '卸载/重载插件时误删了正在使用的 burn=on 会话！')
+    globalThis.__DSH_INCOGNITO__.map.delete(activeReloadId)
+
+    // Now kill the live child process and start another host -> liveDir MUST now be reaped!
+    liveChild.kill()
+    await new Promise(resolve => liveChild.once('exit', resolve))
+    await sleep(60)
+    const hostAfterExit = makeContext(services)
+    plugin.apply(hostAfterExit.ctx)
+    await sleep(220)
+    assert.equal(existsSync(liveDir), false, '原进程退出后，新启动进程未回收残留的 burn=on 会话')
+    await hostAfterExit.disposeAll()
   } finally {
-    globalThis.__DSH_INCOGNITO__.map.delete(crashKeepId)
+    try {
+      liveChild.kill()
+    } catch {}
+    globalThis.__DSH_INCOGNITO__.map.delete(keepOffId)
     process.env.DSH_HOME = savedHome
   }
+})
+
+await check('图二#1 焚毁中途退出，retryPendingBurn 复用完整流程清理附件、spool、索引与目录', async () => {
+  const retryRoot = await mkdtemp(join(tmpdir(), 'incognito-full-retry-'))
+  const savedHome = process.env.DSH_HOME
+  const savedSpoolDir = process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR
+  process.env.DSH_HOME = retryRoot
+  const retrySpoolDir = join(retryRoot, 'spool')
+  process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = retrySpoolDir
+  const retryId = 'sess-mid-burn-crash'
+  const retryHash = 'd'.repeat(64)
+  const retryDir = join(retryRoot, 'sessions', PROJECT, retryId)
+  const retryAtt = join(retryRoot, 'cache', 'attachments', 'request-images', 'dd', retryHash)
+  const retryCache = join(retryRoot, 'storages', 'session_projcache', 'sessions', `${retryId}.json`)
+  const retrySpoolFile = join(retrySpoolDir, 'local-3111.jsonl')
+  const indexedDeleted = []
+  services.sessionQuery = {
+    async deleteSession(id) {
+      indexedDeleted.push(id)
+    },
+  }
+  await mkdir(retryDir, { recursive: true })
+  await mkdir(dirname(retryAtt), { recursive: true })
+  await mkdir(dirname(retryCache), { recursive: true })
+  await mkdir(retrySpoolDir, { recursive: true })
+  await writeFile(join(retryDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`{"img":"${retryHash}"}\n`)))
+  await writeFile(retryAtt, 'orphan-img')
+  await writeFile(retryCache, '{}')
+  await writeFile(
+    retrySpoolFile,
+    [
+      JSON.stringify({ eventId: 'r1', body: { sessionId: retryId } }),
+      JSON.stringify({ eventId: 'r2', body: { sessionId: 'other-session' } }),
+    ].join('\n') + '\n',
+    'utf8',
+  )
+  await mkdir(join(retryRoot, 'dsh-incognito'), { recursive: true })
+  await writeFile(
+    join(retryRoot, 'dsh-incognito', 'sessions.json'),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [retryId]: { injectMemory: false, writeMemory: false, burnAfterRead: true, since: Date.now() - 5000, ownerPid: 999999, ownerBootId: 'dead' },
+      },
+      pendingBurns: {
+        [retryId]: { id: retryId, directory: retryDir, reason: 'exit', since: Date.now() - 5000, ownerPid: 999999, ownerBootId: 'dead' },
+      },
+    }),
+    'utf8',
+  )
+  try {
+    const hostRetry = makeContext(services)
+    plugin.apply(hostRetry.ctx)
+    await sleep(250)
+    assert.equal(existsSync(retryDir), false, 'retryPendingBurn 未删除会话目录')
+    assert.equal(existsSync(retryCache), false, 'retryPendingBurn 未删除投影缓存')
+    assert.equal(existsSync(retryAtt), false, 'retryPendingBurn 漏删孤立附件！')
+    const spoolAfter = await readFile(retrySpoolFile, 'utf8')
+    assert.equal(spoolAfter.includes(retryId), false, 'retryPendingBurn 漏清 spool 记录！')
+    assert.equal(spoolAfter.includes('other-session'), true, 'retryPendingBurn 误删其他会话 spool')
+    assert.deepEqual(indexedDeleted, [retryId], 'retryPendingBurn 未调用 sessionQuery.deleteSession')
+    await hostRetry.disposeAll()
+  } finally {
+    delete services.sessionQuery
+    process.env.DSH_HOME = savedHome
+    process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = savedSpoolDir
+  }
+})
+
+await check('图二#2 多进程写入 sessions.json 加锁并先读盘合并，不互相覆盖', async () => {
+  const mergeRoot = await mkdtemp(join(tmpdir(), 'incognito-merge-state-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = mergeRoot
+  const procASess = 'sess-from-proc-a'
+  const procBSess = 'sess-from-proc-b'
+  await mkdir(join(mergeRoot, 'dsh-incognito'), { recursive: true })
+  // Simulate Process A already wrote procASess to sessions.json
+  await writeFile(
+    join(mergeRoot, 'dsh-incognito', 'sessions.json'),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [procASess]: {
+          injectMemory: false,
+          writeMemory: false,
+          burnAfterRead: false,
+          since: Date.now() - 1000,
+          ownerPid: process.pid,
+          ownerBootId: 'other-proc-a',
+          updatedAt: Date.now() - 1000,
+        },
+      },
+      pendingBurns: {},
+      pendingSpoolPurges: {},
+    }),
+    'utf8',
+  )
+  try {
+    // Process B starts and enables procBSess without erasing procASess
+    const hostB = makeContext(services)
+    plugin.apply(hostB.ctx)
+    await sleep(100)
+    const cmdB = hostB.commands.get('incognito')
+    await cmdB.handler({
+      commandId: 'test',
+      rawInput: 'on inject=off write=off burn=off',
+      signal: new AbortController().signal,
+      agent: { session: { id: procBSess, header: { cwd: mergeRoot } }, ctx: hostB.ctx },
+    })
+    const merged = JSON.parse(await readFile(join(mergeRoot, 'dsh-incognito', 'sessions.json'), 'utf8'))
+    assert.ok(merged.sessions[procASess], '进程 B 写入覆盖丢掉了进程 A 的无痕会话！')
+    assert.ok(merged.sessions[procBSess], '进程 B 自身无痕会话未写入')
+    await hostB.disposeAll()
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(procASess)
+    globalThis.__DSH_INCOGNITO__.map.delete(procBSess)
+    process.env.DSH_HOME = savedHome
+  }
+})
+
+await check('图二 额外#1 子代理会话自动继承父会话无痕开关并拦截记忆工具', async () => {
+  const parentId = 'sess-parent-incog'
+  const childId = 'sess-child-subagent'
+  await run('on inject=off write=off burn=off', parentId)
+  await host.emit('session/created', { id: childId, header: { parentSessionId: parentId, createdAt: Date.now() } })
+  const childEntry = registry(childId)
+  assert.ok(childEntry, '子代理会话未继承父会话无痕状态')
+  assert.equal(childEntry.injectMemory, false)
+  assert.equal(childEntry.writeMemory, false)
+  assert.equal(childEntry.inheritedFrom, parentId)
+  const dSave = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: childId, header: { parentSessionId: parentId } } } }, next)
+  const dRecall = await host.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: childId, header: { parentSessionId: parentId } } } }, next)
+  assert.equal(dSave.kind, 'deny', '子代理会话未拦截 memory_save')
+  assert.equal(dRecall.kind, 'deny', '子代理会话未拦截 memory_recall')
+  await run('off burn=off', childId)
+  await run('off burn=off', parentId)
 })
 
 await check('问题#6 sessions.json 损坏时备份原文件并在 status / status json / 命令回复中向用户显著告警', async () => {
@@ -1096,6 +1280,29 @@ if (hookPath && existsSync(hookPath)) {
       process.env.AGENTMEMORY_CAPTURE_SPOOL = prevSpoolFlag
       process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = prevSpoolDir
     }
+  })
+
+  await check('Phase B 图二#4 会话焚毁移出 map 后，observe / session-start / session-end / pre-step 仍全部阻断迟到事件', async () => {
+    const lateSession = sessionOf('session-burned-late-events')
+    // Simulate post-burn state: removed from map, only present in burned Set
+    globalThis.__DSH_INCOGNITO__.map.delete(lateSession.id)
+    globalThis.__DSH_INCOGNITO__.burned.add(lateSession.id)
+    calls.length = 0
+    await memory.emit('session/created', lateSession)
+    await memory.emit('session/event', lateSession, {
+      seq: 1,
+      time: Date.now(),
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'late secret after burn' }] },
+    })
+    const lateDecision = await step(lateSession)
+    await memory.emit('session/disposed', lateSession)
+    await sleep(150)
+    assert.equal(count('/session/start'), 0, '焚毁后迟到事件仍上报了 /session/start')
+    assert.equal(count('/observe'), 0, '焚毁后迟到事件仍上报了 /observe')
+    assert.equal(count('/context'), 0, '焚毁后迟到事件仍请求了 /context')
+    assert.equal(count('/session/end'), 0, '焚毁后迟到事件仍上报了 /session/end')
+    assert.equal(lateDecision.messages.length, 1, '焚毁后仍注入了记忆消息')
   })
 
   await memory.disposeAll()

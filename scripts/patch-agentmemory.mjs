@@ -49,26 +49,33 @@ const TARGETS = [
 const LEGACY_INLINE_AUTO_LINE =
   '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }\n'
 
+const NEW_HELPER_BODY = [
+  `\t// ${MARK} Shared per-session switch state (burned-aware), written by the dsh-incognito bundle.`,
+  '\tconst incognitoOf = (id) => {',
+  '\t\ttry {',
+  '\t\t\tconst shared = globalThis.__DSH_INCOGNITO__;',
+  '\t\t\tif (!shared || !id) return undefined;',
+  '\t\t\tif (shared.burned instanceof Set && shared.burned.has(id)) {',
+  '\t\t\t\treturn { injectMemory: false, writeMemory: false, burnAfterRead: true };',
+  '\t\t\t}',
+  '\t\t\tconst map = shared.map instanceof Map ? shared.map : undefined;',
+  '\t\t\tconst entry = map ? map.get(id) : undefined;',
+  '\t\t\treturn entry && typeof entry === "object" ? entry : undefined;',
+  '\t\t} catch {',
+  '\t\t\treturn undefined;',
+  '\t\t}',
+  '\t};',
+  '',
+].join('\n')
+
+const LEGACY_HELPER_RE = /\t\/\/ \[dsh-incognito\] Shared per-session switch state,[^\n]*\n\tconst incognitoOf = \(id\) => \{\n[\s\S]*?\n\t\};\n|\t\/\/ \[dsh-incognito\] Shared per-session switch state,[^\n]*\n\tconst incognitoOf = [^\n]*;\n/u
+
 const PATCHES = [
   {
     id: 'helper',
-    marker: `\t// ${MARK} Shared per-session switch state`,
+    marker: `\t// ${MARK} Shared per-session switch state (burned-aware)`,
     find: '\tasync function post(path, body, signal) {\n',
-    replace: [
-      `\t// ${MARK} Shared per-session switch state, written by the dsh-incognito bundle.`,
-      '\tconst incognitoOf = (id) => {',
-      '\t\ttry {',
-      '\t\t\tconst shared = globalThis.__DSH_INCOGNITO__;',
-      '\t\t\tconst map = shared && shared.map instanceof Map ? shared.map : undefined;',
-      '\t\t\tconst entry = map && id ? map.get(id) : undefined;',
-      '\t\t\treturn entry && typeof entry === "object" ? entry : undefined;',
-      '\t\t} catch {',
-      '\t\t\treturn undefined;',
-      '\t\t}',
-      '\t};',
-      '\tasync function post(path, body, signal) {',
-      '',
-    ].join('\n'),
+    replace: `${NEW_HELPER_BODY}\tasync function post(path, body, signal) {\n`,
   },
   {
     id: 'handshake',
@@ -235,6 +242,7 @@ async function main() {
   const crlf = raw.includes('\r\n')
   const text = crlf ? raw.replaceAll('\r\n', '\n') : raw
   const hasLegacyAuto = text.includes(LEGACY_INLINE_AUTO_LINE)
+  const hasLegacyHelper = !text.includes(PATCHES[0].marker) && LEGACY_HELPER_RE.test(text)
   const guarded = patch => text.includes(patch.marker) && !(patch.id === 'session-start' && hasLegacyAuto)
 
   if (options.mode === 'check') {
@@ -245,9 +253,11 @@ async function main() {
       if (ok) done += 1
       const detail = ok
         ? '守卫已就位'
-        : patch.id === 'session-start' && hasLegacyAuto
-          ? '需升级（移除 sessionState 内旧版 autoEnable）'
-          : (locate(text, patch) >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
+        : patch.id === 'helper' && hasLegacyHelper
+          ? '需升级（升级 incognitoOf 支持 burned 会话拦截）'
+          : patch.id === 'session-start' && hasLegacyAuto
+            ? '需升级（移除 sessionState 内旧版 autoEnable）'
+            : (locate(text, patch) >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
       console.log(`  ${ok ? '✔' : '✘'} ${patch.id.padEnd(16)} ${detail}`)
     }
     console.log(done === PATCHES.length ? '结论：守卫齐全。' : `结论：${done}/${PATCHES.length} 处守卫在位。`)
@@ -261,6 +271,10 @@ async function main() {
 
   let next = text
   let applied = 0
+  if (!next.includes(PATCHES[0].marker) && LEGACY_HELPER_RE.test(next)) {
+    next = next.replace(LEGACY_HELPER_RE, NEW_HELPER_BODY)
+    applied += 1
+  }
   if (next.includes(LEGACY_INLINE_AUTO_LINE)) {
     next = next.replaceAll(LEGACY_INLINE_AUTO_LINE, '')
     applied += 1
