@@ -17,50 +17,70 @@ window.__ModuleLoader__.load({
 
     const React = require('react')
     const h = React.createElement
+    let createPortal = null
+    try {
+      const ReactDOM = require('react-dom')
+      if (typeof ReactDOM?.createPortal === 'function') createPortal = ReactDOM.createPortal
+    } catch {
+      /* fallback to inline fixed positioning when react-dom is not exposed */
+    }
 
-    const DEFAULT_STORAGE_KEY = 'dsh-incognito:defaults:v1'
-    const FALLBACK_DEFAULTS = {
+    const FALLBACK_DEFAULTS = Object.freeze({
       injectMemory: false,
       writeMemory: false,
       burnAfterRead: true,
-    }
+    })
 
-    function loadSavedDefaults() {
-      try {
-        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(DEFAULT_STORAGE_KEY) : null
-        if (!raw) return { ...FALLBACK_DEFAULTS }
-        const parsed = JSON.parse(raw)
-        return {
-          injectMemory: typeof parsed?.injectMemory === 'boolean' ? parsed.injectMemory : FALLBACK_DEFAULTS.injectMemory,
-          writeMemory: typeof parsed?.writeMemory === 'boolean' ? parsed.writeMemory : FALLBACK_DEFAULTS.writeMemory,
-          burnAfterRead: typeof parsed?.burnAfterRead === 'boolean' ? parsed.burnAfterRead : FALLBACK_DEFAULTS.burnAfterRead,
-        }
-      } catch {
-        return { ...FALLBACK_DEFAULTS }
-      }
-    }
+    // In-memory mirror of the host's `incognito.config.json` (single source of truth).
+    // Hydrated from `/incognito status` and updated on `/incognito default`.
+    let hostDefaults = { ...FALLBACK_DEFAULTS }
 
-    function saveLocalDefaults(mode) {
-      try {
-        if (typeof localStorage !== 'undefined') {
-          localStorage.setItem(DEFAULT_STORAGE_KEY, JSON.stringify({
-            injectMemory: Boolean(mode.injectMemory),
-            writeMemory: Boolean(mode.writeMemory),
-            burnAfterRead: Boolean(mode.burnAfterRead),
-          }))
-        }
-      } catch {
-        /* ignore storage quota errors */
-      }
-    }
-
-    // Per-session UI state cache (survives slot re-renders while the app is open)
+    // Bounded per-session UI state cache (cleared on plugin dispose).
+    const MAX_CACHED_SESSIONS = 200
     const sessionUiState = new Map()
     function getSessionState(sessionId) {
       if (!sessionUiState.has(sessionId)) {
-        sessionUiState.set(sessionId, { active: false, mode: loadSavedDefaults() })
+        return { active: false, mode: { ...hostDefaults }, dirty: false }
       }
       return sessionUiState.get(sessionId)
+    }
+    function setSessionState(sessionId, next) {
+      if (!sessionId) return
+      if (sessionUiState.has(sessionId)) {
+        sessionUiState.delete(sessionId)
+      } else if (sessionUiState.size >= MAX_CACHED_SESSIONS) {
+        const oldest = sessionUiState.keys().next().value
+        if (oldest !== undefined) sessionUiState.delete(oldest)
+      }
+      sessionUiState.set(sessionId, next)
+    }
+
+    function parseModeSegment(segment) {
+      if (typeof segment !== 'string') return null
+      const inj = /记忆带入=(开|关)/u.exec(segment)
+      const wrt = /记忆写入=(开|关)/u.exec(segment)
+      const brn = /阅后即焚=(开|关)/u.exec(segment)
+      if (!inj || !wrt || !brn) return null
+      return {
+        injectMemory: inj[1] === '开',
+        writeMemory: wrt[1] === '开',
+        burnAfterRead: brn[1] === '开',
+      }
+    }
+
+    function parseStatusText(text) {
+      if (typeof text !== 'string' || !text) return null
+      const activeMatch = /当前会话：无痕模式已开启（([^）]+)）/u.exec(text)
+      const inactiveMatch = /当前会话：不在无痕模式/u.test(text)
+      const defaultMatch = /本机默认：([^\r\n]+)/u.exec(text)
+      const defaults = defaultMatch ? parseModeSegment(defaultMatch[1]) : null
+      if (activeMatch) {
+        return { active: true, mode: parseModeSegment(activeMatch[1]), defaults }
+      }
+      if (inactiveMatch) {
+        return { active: false, mode: null, defaults }
+      }
+      return defaults ? { active: null, mode: null, defaults } : null
     }
 
     const STYLE_ID = 'dsh-incognito-client-styles'
@@ -109,11 +129,10 @@ window.__ModuleLoader__.load({
   box-shadow: 0 0 6px rgba(99, 102, 241, 0.75);
 }
 .dsh-incog-pop {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
+  position: fixed;
   z-index: 9999;
   width: 300px;
+  box-sizing: border-box;
   padding: 14px;
   border-radius: 12px;
   background: var(--dsw-specific-menu, var(--dsw-alias-bg-elevated, #181B24));
@@ -272,13 +291,17 @@ window.__ModuleLoader__.load({
 }
 `
 
-    function ensureStyle() {
-      if (typeof document === 'undefined') return
-      if (document.getElementById(STYLE_ID)) return
+    function mountStyle() {
+      if (typeof document === 'undefined') return () => {}
+      const existing = document.getElementById(STYLE_ID)
+      if (existing) existing.remove()
       const style = document.createElement('style')
       style.id = STYLE_ID
       style.textContent = CSS
       document.head.appendChild(style)
+      return () => {
+        if (style.isConnected) style.remove()
+      }
     }
 
     function IncognitoIcon(props) {
@@ -312,30 +335,144 @@ window.__ModuleLoader__.load({
       ].join(' ')
     }
 
+    const POPOVER_WIDTH = 300
+    const VIEWPORT_PAD = 8
+
+    function computePopoverPos(anchorEl) {
+      if (!anchorEl || typeof window === 'undefined') return null
+      const rect = anchorEl.getBoundingClientRect()
+      const vw = window.innerWidth || document.documentElement?.clientWidth || 1024
+      const vh = window.innerHeight || document.documentElement?.clientHeight || 768
+      const width = Math.min(POPOVER_WIDTH, Math.max(220, vw - VIEWPORT_PAD * 2))
+      let left = rect.right - width
+      if (left < VIEWPORT_PAD) left = VIEWPORT_PAD
+      if (left + width > vw - VIEWPORT_PAD) left = Math.max(VIEWPORT_PAD, vw - width - VIEWPORT_PAD)
+      const top = Math.min(Math.max(VIEWPORT_PAD, rect.bottom + 8), Math.max(VIEWPORT_PAD, vh - 120))
+      return { top: Math.round(top), left: Math.round(left), width }
+    }
+
     function IncognitoHeaderButton(props) {
       const { sessionId, execute } = props
       const initial = getSessionState(sessionId)
       const [open, setOpen] = React.useState(false)
+      const [popPos, setPopPos] = React.useState(null)
       const [active, setActive] = React.useState(initial.active)
       const [mode, setMode] = React.useState(initial.mode)
       const [busy, setBusy] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
       const wrapRef = React.useRef(null)
+      const popRef = React.useRef(null)
+      const executeRef = React.useRef(execute)
+      executeRef.current = execute
+      const sessionIdRef = React.useRef(sessionId)
+      sessionIdRef.current = sessionId
 
-      // Sync local React state when switching sessions
+      const applyHostStatus = React.useCallback(
+        (text, forSessionId = sessionIdRef.current, { forceMode = false } = {}) => {
+          const parsed = parseStatusText(text)
+          if (!parsed) return false
+          if (parsed.defaults) {
+            hostDefaults = { ...parsed.defaults }
+          }
+          const isCurrent = forSessionId === sessionIdRef.current
+          if (parsed.active === true && parsed.mode) {
+            const cached = getSessionState(forSessionId)
+            const nextMode = !forceMode && cached.active && cached.dirty ? cached.mode : { ...parsed.mode }
+            const nextDirty = !forceMode && cached.active && cached.dirty
+            setSessionState(forSessionId, { active: true, mode: { ...nextMode }, dirty: nextDirty })
+            if (isCurrent) {
+              setActive(true)
+              setMode(nextMode)
+            }
+            return true
+          }
+          if (parsed.active === false) {
+            const cached = getSessionState(forSessionId)
+            const nextMode = !forceMode && !cached.active && cached.dirty ? cached.mode : { ...hostDefaults }
+            const nextDirty = !forceMode && !cached.active && cached.dirty
+            setSessionState(forSessionId, { active: false, mode: { ...nextMode }, dirty: nextDirty })
+            if (isCurrent) {
+              setActive(false)
+              setMode(nextMode)
+            }
+            return true
+          }
+          return false
+        },
+        [],
+      )
+
+      // Sync local React state & hydrate true host state on mount / session switch
       React.useEffect(() => {
-        const next = getSessionState(sessionId)
+        const targetSessionId = sessionId
+        const next = getSessionState(targetSessionId)
         setActive(next.active)
         setMode({ ...next.mode })
         setOpen(false)
+        setBusy(false)
         setNotice(null)
-      }, [sessionId])
+
+        if (!targetSessionId || typeof executeRef.current !== 'function') return
+        let cancelled = false
+        Promise.resolve(executeRef.current('/incognito status'))
+          .then(res => {
+            if (cancelled) return
+            if (res?.ok && res.value?.kind === 'success') {
+              applyHostStatus(res.value.text, targetSessionId)
+            }
+          })
+          .catch(() => {
+            /* keep cached/fallback state when host is temporarily unavailable */
+          })
+        return () => {
+          cancelled = true
+        }
+      }, [sessionId, applyHostStatus])
+
+      // Also refresh from host whenever the popover opens (catches CLI /incognito changes)
+      React.useEffect(() => {
+        if (!open || !sessionId || typeof executeRef.current !== 'function') return
+        const targetSessionId = sessionId
+        let cancelled = false
+        Promise.resolve(executeRef.current('/incognito status'))
+          .then(res => {
+            if (cancelled) return
+            if (res?.ok && res.value?.kind === 'success') {
+              applyHostStatus(res.value.text, targetSessionId)
+            }
+          })
+          .catch(() => {
+            /* ignore transient sync error while opening */
+          })
+        return () => {
+          cancelled = true
+        }
+      }, [open, sessionId, applyHostStatus])
+
+      // Position fixed popover relative to header button; recalculate on resize / scroll
+      React.useLayoutEffect(() => {
+        if (!open) {
+          setPopPos(null)
+          return
+        }
+        const update = () => setPopPos(computePopoverPos(wrapRef.current))
+        update()
+        window.addEventListener('resize', update)
+        window.addEventListener('scroll', update, true)
+        return () => {
+          window.removeEventListener('resize', update)
+          window.removeEventListener('scroll', update, true)
+        }
+      }, [open])
 
       // Close popover on outside click or Escape
       React.useEffect(() => {
         if (!open) return
         const onPointerDown = event => {
-          if (wrapRef.current && !wrapRef.current.contains(event.target)) {
+          const target = event.target
+          const insideWrap = wrapRef.current && wrapRef.current.contains(target)
+          const insidePop = popRef.current && popRef.current.contains(target)
+          if (!insideWrap && !insidePop) {
             setOpen(false)
           }
         }
@@ -353,62 +490,85 @@ window.__ModuleLoader__.load({
       const toggleSwitch = key => {
         setMode(prev => {
           const updated = { ...prev, [key]: !prev[key] }
-          sessionUiState.set(sessionId, { active, mode: updated })
+          setSessionState(sessionId, { active, mode: updated, dirty: true })
           return updated
         })
       }
 
       const runCmd = async (line, onSuccess) => {
+        const targetSessionId = sessionId
         setBusy(true)
         setNotice(null)
         try {
-          const res = await execute(line)
+          const res = await executeRef.current(line)
+          const stillCurrent = sessionIdRef.current === targetSessionId
           if (!res?.ok) {
-            setNotice({ err: true, text: res?.error?.message || '命令执行失败' })
+            if (stillCurrent) setNotice({ err: true, text: res?.error?.message || '命令执行失败' })
             return
           }
           if (res.value === undefined) {
-            setNotice({ err: true, text: '未找到 /incognito 命令，请确认已重启 DSH。' })
+            if (stillCurrent) setNotice({ err: true, text: '未找到 /incognito 命令，请确认已重启 DSH。' })
             return
           }
           if (res.value?.kind === 'error') {
-            setNotice({ err: true, text: res.value.text || '执行出错' })
+            if (stillCurrent) setNotice({ err: true, text: res.value.text || '执行出错' })
             return
           }
-          onSuccess(res.value)
+          onSuccess(res.value, { targetSessionId, stillCurrent })
         } catch (error) {
-          setNotice({ err: true, text: String(error?.message || error) })
+          if (sessionIdRef.current === targetSessionId) {
+            setNotice({ err: true, text: String(error?.message || error) })
+          }
         } finally {
-          setBusy(false)
+          if (sessionIdRef.current === targetSessionId) {
+            setBusy(false)
+          }
         }
       }
 
       const onEnable = () => {
-        runCmd(`/incognito on ${modeArgs(mode)}`, () => {
-          setActive(true)
-          sessionUiState.set(sessionId, { active: true, mode: { ...mode } })
-          setNotice({ err: false, text: '已对本会话生效' })
+        const snapshot = { ...mode }
+        runCmd(`/incognito on ${modeArgs(snapshot)}`, (_value, { targetSessionId, stillCurrent }) => {
+          setSessionState(targetSessionId, { active: true, mode: snapshot, dirty: false })
+          if (stillCurrent) {
+            setActive(true)
+            setNotice({ err: false, text: '已对本会话生效' })
+          }
         })
       }
 
       const onDisable = () => {
-        runCmd('/incognito off', () => {
-          setActive(false)
-          sessionUiState.set(sessionId, { active: false, mode: { ...mode } })
-          setNotice({ err: false, text: mode.burnAfterRead ? '已退出并焚毁本地记录' : '已退出无痕模式' })
+        const snapshot = { ...mode }
+        runCmd('/incognito off', (value, { targetSessionId, stillCurrent }) => {
+          setSessionState(targetSessionId, { active: false, mode: snapshot, dirty: false })
+          if (stillCurrent) {
+            setActive(false)
+            setNotice({ err: false, text: value?.text || '已退出无痕模式' })
+          }
         })
       }
 
       const onSaveDefault = () => {
-        runCmd(`/incognito default ${modeArgs(mode)}`, () => {
-          saveLocalDefaults(mode)
-          setNotice({ err: false, text: '已保存为默认组合' })
+        const snapshot = {
+          injectMemory: Boolean(mode.injectMemory),
+          writeMemory: Boolean(mode.writeMemory),
+          burnAfterRead: Boolean(mode.burnAfterRead),
+        }
+        runCmd(`/incognito default ${modeArgs(snapshot)}`, (_value, { stillCurrent }) => {
+          hostDefaults = snapshot
+          if (stillCurrent) {
+            setNotice({ err: false, text: '已保存到本机默认配置（incognito.config.json）' })
+          }
         })
       }
 
       const onCheckStatus = () => {
-        runCmd('/incognito status', () => {
-          setOpen(false)
+        runCmd('/incognito status', (value, { targetSessionId, stillCurrent }) => {
+          applyHostStatus(value?.text, targetSessionId, { forceMode: true })
+          if (stillCurrent) {
+            const firstLine = typeof value?.text === 'string' ? value.text.split(/\r?\n/u)[0] : ''
+            setNotice({ err: false, text: firstLine || '已与宿主状态同步' })
+          }
         })
       }
 
@@ -440,27 +600,21 @@ window.__ModuleLoader__.load({
         )
       }
 
-      return h(
-        'div',
-        { ref: wrapRef, className: 'dsh-incog-wrap' },
-        h(
-          'button',
-          {
-            type: 'button',
-            className: `dsh-incog-btn${active ? ' active' : ''}`,
-            title: active ? '无痕模式已开启（点击配置或退出）' : '无痕模式',
-            'aria-label': '无痕模式',
-            'aria-expanded': open,
-            onClick: () => setOpen(v => !v),
-          },
-          h(IncognitoIcon, { size: 15 }),
-          active ? h('span', null, '无痕中') : null,
-          active ? h('span', { className: 'dsh-incog-dot' }) : null,
-        ),
-        open
+      const popoverNode =
+        open && popPos
           ? h(
               'div',
-              { className: 'dsh-incog-pop', role: 'dialog', 'aria-label': '无痕模式设置' },
+              {
+                ref: popRef,
+                className: 'dsh-incog-pop',
+                role: 'dialog',
+                'aria-label': '无痕模式设置',
+                style: {
+                  top: `${popPos.top}px`,
+                  left: `${popPos.left}px`,
+                  width: `${popPos.width}px`,
+                },
+              },
               h(
                 'div',
                 { className: 'dsh-incog-head' },
@@ -501,21 +655,52 @@ window.__ModuleLoader__.load({
                 h(
                   'button',
                   { type: 'button', className: 'dsh-incog-link', disabled: busy, onClick: onCheckStatus },
-                  '查看详细状态',
+                  '刷新宿主状态',
                 ),
               ),
               notice
                 ? h('div', { className: `dsh-incog-msg${notice.err ? ' err' : ''}` }, notice.text)
                 : null,
             )
-          : null,
+          : null
+
+      const renderedPopover =
+        popoverNode && createPortal && typeof document !== 'undefined' && document.body
+          ? createPortal(popoverNode, document.body)
+          : popoverNode
+
+      return h(
+        'div',
+        { ref: wrapRef, className: 'dsh-incog-wrap' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: `dsh-incog-btn${active ? ' active' : ''}`,
+            title: active ? '无痕模式已开启（点击配置或退出）' : '无痕模式',
+            'aria-label': '无痕模式',
+            'aria-expanded': open,
+            onClick: () => setOpen(v => !v),
+          },
+          h(IncognitoIcon, { size: 15 }),
+          active ? h('span', null, '无痕中') : null,
+          active ? h('span', { className: 'dsh-incog-dot' }) : null,
+        ),
+        renderedPopover,
       )
     }
 
     const inject = ['slots', 'remote']
 
     function apply(ctx) {
-      ensureStyle()
+      ctx.effect(() => {
+        const removeStyle = mountStyle()
+        return () => {
+          removeStyle()
+          sessionUiState.clear()
+          hostDefaults = { ...FALLBACK_DEFAULTS }
+        }
+      })
       ctx.slots.inject('conversation.session.header.utilities', () =>
         ctx.slots.register(
           {
