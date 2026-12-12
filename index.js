@@ -13,6 +13,7 @@
  * @module dsh-incognito
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { appendFile, copyFile, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
@@ -132,6 +133,7 @@ const auditPath = () => join(stateDir(), 'burn.log')
 const sessionsStatePath = () => join(stateDir(), 'sessions.json')
 const sessionsRoot = () => resolve(join(dshHome(), 'sessions'))
 const projCachePath = id => join(dshHome(), 'storages', 'session_projcache', 'sessions', `${id}.json`)
+const overviewCachePath = () => join(dshHome(), 'storages', 'dsh-context', 'overview-cache.v1.json')
 const attachmentsDir = () => join(dshHome(), 'cache', 'attachments')
 
 // ---------------------------------------------------------------------------
@@ -864,6 +866,57 @@ function describeMode(mode) {
 // Services
 // ---------------------------------------------------------------------------
 
+/** Unwrap Cordis traceable service proxies before patching or reading internal fields. */
+const CORDIS_ORIGINAL = Symbol.for('cordis.original')
+const unwrap = svc => (svc && typeof svc === 'object' ? svc[CORDIS_ORIGINAL] ?? svc : svc)
+
+/** Allowlist ALS for DSH's core sidebar session list only (never sidebar search or external plugins). */
+const coreSidebarListAls = new AsyncLocalStorage()
+/** Allowlist ALS for same-session `readEvent` (e.g. deliverable card clicks inside user's active chat). */
+const allowActiveIncognitoLoadAls = new AsyncLocalStorage()
+
+function isBurned(id) {
+  return Boolean(typeof id === 'string' && id && registry().burned.has(id))
+}
+
+function isIncognitoOrBurned(id) {
+  return Boolean(typeof id === 'string' && id && (registry().burned.has(id) || entryFor(id) !== undefined))
+}
+
+function sessionNotFoundError(id) {
+  const err = new Error(`session "${id}" not found`)
+  err.name = 'SessionQueryError'
+  err.code = 'SESSION_QUERY_SESSION_NOT_FOUND'
+  return err
+}
+
+function patchMethod(target, key, createWrapper, disposers) {
+  if (!target || typeof target !== 'object') return false
+  const orig = target[key]
+  if (typeof orig !== 'function') return false
+  const hadOwn = Object.prototype.hasOwnProperty.call(target, key)
+  const descriptor = hadOwn ? Object.getOwnPropertyDescriptor(target, key) : undefined
+  const wrapped = createWrapper(orig)
+  try {
+    target[key] = wrapped
+  } catch {
+    return false
+  }
+  disposers.push(() => {
+    try {
+      if (target[key] !== wrapped) return
+      if (hadOwn && descriptor) {
+        Object.defineProperty(target, key, descriptor)
+      } else {
+        delete target[key]
+      }
+    } catch {
+      /* best-effort restore on plugin dispose */
+    }
+  })
+  return true
+}
+
 /** Read an optional service without turning a missing provider into a throw. */
 function service(ctx, key) {
   try {
@@ -893,16 +946,18 @@ async function logPathOf(ctx, id) {  const persistence = service(ctx, 'sessionPe
   }
 }
 
-/** All 8 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
+/** All 10 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
 const HOOK_MARKERS = [
   '// [dsh-incognito] Shared per-session switch state (burned-aware)',
   '// [dsh-incognito] Runtime handshake',
-  '// [dsh-incognito] Memory-write-off sessions report nothing',
-  '// [dsh-incognito] A memory-write-off session never registers',
+  '// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write (lazy start).',
+  '// [dsh-incognito] Defer /session/start until the first non-incognito observation or step.',
   '// [dsh-incognito] Auto-enable only on genuinely new session creation',
-  '// [dsh-incognito] A memory-write-off session never reports its end',
+  '// [dsh-incognito] A memory-write-off or never-started session never reports its end.',
   '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context',
+  '// [dsh-incognito] Trigger lazy /session/start on first non-incognito agent step.',
   '// [dsh-incognito] Never drain spooled records belonging to write-off or burned sessions',
+  '// [dsh-incognito] End non-incognito sessions when archived in DSH workspace.',
 ]
 /** Legacy buggy inline autoEnable snippet inside sessionState() that must be upgraded out. */
 const LEGACY_INLINE_AUTO_ENABLE = 'globalThis.__DSH_INCOGNITO__?.autoEnable === true'
@@ -1119,12 +1174,24 @@ async function executeBurnDeletion(ctx, id, directory, cache) {
   const problems = []
   const residuals = []
 
+  // Step 3: Cleanly dispose live AgentLoop / Agent / Session and close JSONL writer BEFORE deleting files.
+  await teardownLiveSession(ctx, id).catch(() => {})
+
+  // Step 4: Evict session_projcache row via official storageDomain table API.
+  await evictProjCacheDomain(ctx, id).catch(() => false)
+
+  // Step 5: Evict id from workspaceRegistry (detach/unpin/unarchive + internal header/path maps).
+  await evictWorkspaceRegistry(ctx, id).catch(() => {})
+
+  // Step 6: Evict sessionQuery observation cache & SQLite FTS5 rows.
+  await cleanupQueryIndex(ctx, id).catch(() => false)
+
+  // Step 7: Scan & remove orphan attachments, purge spool, and remove session dir + projcache fallback.
   const dirPresent = await pathStillExists(directory)
   const attResult = dirPresent
     ? await cleanupOrphanAttachments(directory).catch(() => ({ removed: 0, failed: 0, skipped: true, reason: 'error' }))
     : { removed: 0, failed: 0, skipped: false }
   const spoolResult = await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
-  await cleanupQueryIndex(ctx, id).catch(() => false)
 
   try {
     await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 180 })
@@ -1147,6 +1214,10 @@ async function executeBurnDeletion(ctx, id, directory, cache) {
   } catch (error) {
     problems.push(`投影缓存删除失败：${String(error?.code ?? error?.message ?? error)}`)
   }
+
+  // Step 8: Evict id from dsh-context overview disk cache (atomic rewrite only if present).
+  const overviewEvicted = await evictOverviewCache(id).catch(() => false)
+  if (overviewEvicted) removed.push('overview-cache')
 
   if (attResult.removed > 0) removed.push(`attachments:${attResult.removed}`)
   if (spoolResult.purged > 0) removed.push(`spool:${spoolResult.purged}`)
@@ -1720,24 +1791,227 @@ function maybeAutoEnable(session) {
   return true
 }
 
+const CORDIS_EFFECT = Symbol.for('cordis.effect')
+
+async function runMatchingDisposables(disposables, expectedLabel) {
+  if (!disposables || typeof disposables[Symbol.iterator] !== 'function') return false
+  let ran = false
+  for (const dispose of [...disposables]) {
+    try {
+      if (typeof dispose === 'function' && dispose?.[CORDIS_EFFECT]?.label === expectedLabel) {
+        await dispose()
+        ran = true
+      }
+    } catch {
+      /* continue teardown even if one disposer throws */
+    }
+  }
+  return ran
+}
+
+async function teardownLiveSession(ctx, id) {
+  let tornDown = false
+  try {
+    const sc = unwrap(service(ctx, 'sessionController'))
+    if (await runMatchingDisposables(sc?.ctx?.fiber?._disposables, `agentLoop.lifecycle(${id})`)) {
+      tornDown = true
+    }
+  } catch {
+    /* optional service */
+  }
+  if (!tornDown) {
+    try {
+      const al = unwrap(service(ctx, 'agentLoop'))
+      if (await runMatchingDisposables(al?.runtime?.ctx?.fiber?._disposables, `agentLoop.scope(${id})`)) {
+        tornDown = true
+      } else if (await runMatchingDisposables(al?.ctx?.fiber?._disposables, `agentLoop.scope(${id})`)) {
+        tornDown = true
+      }
+    } catch {
+      /* optional service */
+    }
+  }
+  // Fallback cleanup if the live agent/session/writer is still attached outside AgentLoop lifecycle.
+  try {
+    const agentsRaw = unwrap(service(ctx, 'agents'))
+    if (agentsRaw?.store instanceof Map && agentsRaw.store.has(id) && typeof agentsRaw.detachEntered === 'function') {
+      await agentsRaw.detachEntered(agentsRaw.store.get(id))
+    }
+  } catch {
+    /* optional service */
+  }
+  try {
+    const sessionsRaw = unwrap(service(ctx, 'sessions'))
+    if (sessionsRaw?.store instanceof Map && sessionsRaw.store.has(id)) {
+      const liveSession = sessionsRaw.store.get(id)
+      if (typeof liveSession?.detach === 'function') liveSession.detach()
+    }
+  } catch {
+    /* optional service */
+  }
+  try {
+    const persistRaw = unwrap(service(ctx, 'sessionPersistence'))
+    const writer = persistRaw?.tracker?.writers instanceof Map ? persistRaw.tracker.writers.get(id) : undefined
+    if (writer && typeof writer.close === 'function') {
+      await writer.close().catch(() => {})
+    }
+  } catch {
+    /* optional service */
+  }
+}
+
+async function evictProjCacheDomain(ctx, id) {
+  try {
+    const sd = unwrap(service(ctx, 'storageDomain'))
+    const projDomain = typeof sd?.get === 'function' ? sd.get('session_projcache') : undefined
+    const projTable = typeof projDomain?.table === 'function' ? projDomain.table('sessions') : undefined
+    if (projTable && typeof projTable.delete === 'function') {
+      await projTable.delete(id)
+      return true
+    }
+  } catch {
+    /* optional storageDomain service */
+  }
+  return false
+}
+
+async function evictWorkspaceRegistry(ctx, id) {
+  const wsReg = service(ctx, 'workspaceRegistry')
+  if (!wsReg) return
+  try {
+    if (typeof wsReg.list === 'function') {
+      const list = wsReg.list()
+      if (list && typeof list[Symbol.iterator] === 'function') {
+        for (const ws of list) {
+          if (typeof ws?.detachSession === 'function') {
+            await ws.detachSession(id).catch(() => {})
+          }
+        }
+      }
+    }
+  } catch {
+    /* best effort */
+  }
+  try {
+    if (typeof wsReg.unpinSession === 'function') {
+      await wsReg.unpinSession(id).catch(() => {})
+    }
+  } catch {
+    /* best effort */
+  }
+  try {
+    if (typeof wsReg.unarchiveSession === 'function') {
+      await wsReg.unarchiveSession(id).catch(() => {})
+    }
+  } catch {
+    /* best effort */
+  }
+  try {
+    const wsRaw = unwrap(wsReg)
+    wsRaw?.headers?.delete?.(id)
+    wsRaw?.sessionPaths?.delete?.(id)
+    wsRaw?.missingSessionPaths?.delete?.(id)
+    wsRaw?.invalidSessionPaths?.delete?.(id)
+  } catch {
+    /* best effort */
+  }
+}
+
 async function cleanupQueryIndex(ctx, id) {
+  let cleaned = false
+  try {
+    const sq = unwrap(service(ctx, 'sessionQuery'))
+    if (sq) {
+      if (sq._observations?.cache instanceof Map && sq._observations.cache.delete(id)) {
+        cleaned = true
+      }
+      if (sq._db && typeof sq._deleteSession === 'function') {
+        if (typeof sq._serialized === 'function') {
+          await sq._serialized(undefined, async () => {
+            if (sq._db) {
+              sq._deleteSession('live', id)
+              sq._deleteSession('persisted', id)
+            }
+          }).catch(() => {})
+          cleaned = true
+        } else {
+          sq._deleteSession('live', id)
+          sq._deleteSession('persisted', id)
+          cleaned = true
+        }
+      }
+    }
+  } catch {
+    /* never fail burn due to optional query index service */
+  }
   for (const key of ['sessionQuery', 'sessionSearch', 'sessionIndex']) {
     const svc = service(ctx, key)
     if (!svc) continue
     try {
       if (typeof svc.deleteSession === 'function') {
         await svc.deleteSession(id)
-        return true
-      }
-      if (typeof svc.removeSession === 'function') {
+        cleaned = true
+      } else if (typeof svc.removeSession === 'function') {
         await svc.removeSession(id)
-        return true
+        cleaned = true
       }
     } catch {
       /* never fail burn due to optional query index service */
     }
   }
-  return false
+  return cleaned
+}
+
+async function evictOverviewCache(id) {
+  if (!id) return false
+  const target = overviewCachePath()
+  let parsed
+  try {
+    parsed = JSON.parse(await readFile(target, 'utf8'))
+  } catch {
+    return false
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.sessions)) return false
+  const filtered = parsed.sessions.filter(item => item?.session?.id !== id)
+  if (filtered.length === parsed.sessions.length) return false
+  return atomicWriteJson(target, { ...parsed, sessions: filtered })
+}
+
+async function sweepBurnedOrphans(ctx) {
+  let text
+  try {
+    text = await readFile(auditPath(), 'utf8')
+  } catch {
+    return 0
+  }
+  const burnedIds = new Set()
+  for (const line of text.split('\n')) {
+    const match = /\bburn(?:-retry)? session=([^\s]+) .*?\bok=true\b/u.exec(line)
+    if (!match) continue
+    const id = match[1]
+    if (SAFE_SESSION_ID.test(id) && !WIN_RESERVED_NAME.test(id)) burnedIds.add(id)
+  }
+  if (burnedIds.size === 0) return 0
+  const sessionsSvc = unwrap(service(ctx, 'sessions'))
+  let swept = 0
+  for (const id of burnedIds) {
+    if (entryFor(id)) continue
+    if (sessionsSvc?.store instanceof Map && sessionsSvc.store.has(id)) continue
+    const cache = projCachePath(id)
+    const cacheExists = await pathStillExists(cache)
+    const dirExists = Boolean(await findSessionDirOnDisk(id))
+    if (dirExists) continue
+    if (!cacheExists) continue
+    markBurned(id)
+    await evictProjCacheDomain(ctx, id).catch(() => false)
+    await rm(cache, { force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {})
+    await evictWorkspaceRegistry(ctx, id).catch(() => {})
+    await cleanupQueryIndex(ctx, id).catch(() => false)
+    await evictOverviewCache(id).catch(() => false)
+    swept += 1
+    await audit(`orphan-projcache-sweep session=${id} ok=true`)
+  }
+  return swept
 }
 
 async function burnOnce(ctx, id, reason) {
@@ -1768,15 +2042,23 @@ async function burnOnce(ctx, id, reason) {
     return { ok: false, refused: true, message: `已拒绝删除：${problem}。未删除任何文件。` }
   }
 
+  // Step 1: Mark burned FIRST so projection cache writes & sessionQuery immediately suppress this id.
   markBurned(id)
   const cache = projCachePath(id)
   setOwnedPendingBurn(id, { directory, reason, since: Date.now() })
   await persistRuntimeState()
 
-  await archiveQuietly(ctx, id)
+  // Step 2: Stop running work (skip archiveSession when already triggered by workspace/session-archived).
+  if (typeof ctx?.parallel === 'function') {
+    await ctx.parallel('workspace/session-stop', { sessionId: id }).catch(() => {})
+  }
+  if (reason !== 'archived') {
+    await archiveQuietly(ctx, id)
+  }
 
   // Re-verify the exact entry reference after async waits (guards against concurrent re-enable / burn=off).
   if (entryFor(id) !== entry || entry.burnAfterRead !== true) {
+    registry().burned.delete(id)
     removePendingBurnState(id)
     clearRetryTimer(id)
     await persistRuntimeState()
@@ -1825,8 +2107,12 @@ async function reapStartupBurn(ctx, id, entry) {
   if (result.notFound) {
     markBurned(id)
     const cache = projCachePath(id)
+    await evictProjCacheDomain(ctx, id).catch(() => false)
+    await evictWorkspaceRegistry(ctx, id).catch(() => {})
+    await cleanupQueryIndex(ctx, id).catch(() => false)
     await rm(cache, { force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {})
     await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
+    await evictOverviewCache(id).catch(() => false)
     if (registry().map.get(id) === entry) {
       removeSessionState(id)
       await persistRuntimeState()
@@ -1842,6 +2128,7 @@ async function reapStartupBurn(ctx, id, entry) {
 
 const HINT_NAME = 'incognito'
 const hints = new WeakMap()
+const activeAgents = new Map()
 
 function promptService(ctx, agent) {
   const presets = service(ctx, 'agentPresets')
@@ -1911,10 +2198,12 @@ function installHint(ctx, agent, mode) {
 // Enable / disable / status
 // ---------------------------------------------------------------------------
 
-async function enable(ctx, invocation, mode, note) {
-  const session = sessionOf(invocation)
-  const id = session?.id
-  if (!id) return { kind: 'error', text: '当前没有活动会话，无法开启无痕模式。' }
+async function enableSession(ctx, target, mode, note) {
+  const id = target?.id
+  if (typeof id !== 'string' || !id) return { kind: 'error', text: '当前没有活动会话，无法开启无痕模式。' }
+  if (!SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) {
+    return { kind: 'error', text: '无效的会话 ID，无法开启无痕模式。' }
+  }
   const logPath = await logPathOf(ctx, id)
   registry().burned.delete(id)
   setOwnedSession(id, {
@@ -1922,7 +2211,7 @@ async function enable(ctx, invocation, mode, note) {
     writeMemory: mode.writeMemory,
     burnAfterRead: mode.burnAfterRead,
     since: Date.now(),
-    cwd: session?.header?.cwd,
+    cwd: target?.cwd,
     logPath,
   })
   if (!mode.burnAfterRead) {
@@ -1934,7 +2223,11 @@ async function enable(ctx, invocation, mode, note) {
   if (!mode.writeMemory) {
     spoolResult = await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
   }
-  installHint(ctx, invocation.agent, mode)
+  const agent = target?.agent ?? activeAgents.get(id)
+  installHint(ctx, agent, mode)
+  const hasPriorHistory = mode.burnAfterRead ? (Boolean(logPath) || isLikelyExistingSessionOnDiskSync(id)) : false
+  // Drop any pre-existing session_projcache row via official storageDomain API so cold stats do not linger while incognito.
+  await evictProjCacheDomain(ctx, id).catch(() => false)
   await audit(`on session=${id} ${JSON.stringify(mode)} logResolved=${Boolean(logPath)} persisted=${statePersisted}`)
   const lines = [`无痕模式已开启（本会话）：${describeMode(mode)}`]
   if (note) lines.push(note)
@@ -1943,7 +2236,6 @@ async function enable(ctx, invocation, mode, note) {
   const cfgNote = formatConfigWarning()
   if (cfgNote) lines.push(cfgNote)
   if (mode.burnAfterRead) {
-    const hasPriorHistory = Boolean(logPath) || isLikelyExistingSessionOnDiskSync(id)
     if (hasPriorHistory) {
       lines.push('注意：本会话已开启阅后即焚——直接关闭/释放会话、归档或执行 /incognito off confirm 时，将永久删除整场会话目录（包含开启无痕前的全部历史记录）。如需保留历史请立即改为 /incognito on burn=off。')
     } else {
@@ -1977,18 +2269,26 @@ async function enable(ctx, invocation, mode, note) {
   return { kind: 'success', text: lines.join('\n') }
 }
 
+async function enable(ctx, invocation, mode, note) {
+  const session = sessionOf(invocation)
+  return enableSession(ctx, { id: session?.id, cwd: session?.header?.cwd, agent: invocation?.agent }, mode, note)
+}
+
 const CONFIRM_WORDS = new Set(['confirm', '确认', '--confirm'])
 
-async function disable(ctx, invocation, tokens = []) {
-  const id = sessionIdOf(invocation)
-  if (!id) return { kind: 'error', text: '当前没有活动会话。' }
+async function disableSession(ctx, target, options = {}) {
+  const id = target?.id
+  if (typeof id !== 'string' || !id) return { kind: 'error', text: '当前没有活动会话。' }
+  if (!SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) {
+    return { kind: 'error', text: '已拒绝删除：会话 id 包含非法路径字符或保留名。' }
+  }
   if (!entryFor(id)) await syncSessionsFromDiskIfChanged()
   const entry = entryFor(id)
   if (!entry) return { kind: 'success', text: '当前会话不在无痕模式，未做改动。' }
 
-  let confirmed = false
+  let confirmed = Boolean(options.confirmed)
   const modeTokens = []
-  for (const token of tokens) {
+  for (const token of options.tokens ?? []) {
     if (CONFIRM_WORDS.has(String(token).toLowerCase())) {
       confirmed = true
     } else {
@@ -1997,6 +2297,9 @@ async function disable(ctx, invocation, tokens = []) {
   }
 
   let effectiveBurn = entry.burnAfterRead === true
+  if (typeof options.burnAfterRead === 'boolean') {
+    effectiveBurn = options.burnAfterRead
+  }
   if (modeTokens.length > 0) {
     const { mode, errors } = parseModeTokens(modeTokens, entry)
     if (errors.length) return { kind: 'error', text: errors.join('\n') }
@@ -2014,12 +2317,12 @@ async function disable(ctx, invocation, tokens = []) {
     }
   }
 
-  if (modeTokens.length > 0 && entry.burnAfterRead !== effectiveBurn) {
+  if (entry.burnAfterRead !== effectiveBurn) {
     setOwnedSession(id, { ...entry, burnAfterRead: effectiveBurn })
     await persistRuntimeState()
   }
 
-  dropHint(invocation.agent)
+  dropHint(target?.agent ?? activeAgents.get(id))
   if (effectiveBurn) {
     const result = await burn(ctx, id, 'exit')
     if (result.ok) {
@@ -2042,12 +2345,15 @@ async function disable(ctx, invocation, tokens = []) {
   return { kind: 'success', text: '已退出无痕，本地记录保持原样。' }
 }
 
-async function status(ctx, invocation, tokens = []) {
-  const id = sessionIdOf(invocation)
-  const defaults = await readDefaultMode()
+async function disable(ctx, invocation, tokens = []) {
+  return disableSession(ctx, { id: sessionIdOf(invocation), agent: invocation?.agent }, { tokens })
+}
+
+async function buildStatusPayload(ctx, id) {
+  const cfg = await readConfig()
+  const defaults = coerceMode(cfg)
   if (id && !entryFor(id)) await syncSessionsFromDiskIfChanged()
-  const entry = entryFor(id)
-  if (!id) return { kind: 'error', text: '当前没有活动会话。' }
+  const entry = id ? entryFor(id) : undefined
   const hs = runtimeHookHandshake()
   const guard = await hookGuardState()
   const warnings = []
@@ -2076,21 +2382,37 @@ async function status(ctx, invocation, tokens = []) {
         all: warnings,
       }
     : null
+  return {
+    entry,
+    cfg,
+    defaults,
+    hs,
+    guard,
+    warningPayload,
+    json: {
+      active: Boolean(entry),
+      mode: entry ? coerceMode(entry) : null,
+      defaults,
+      autoEnable: Boolean(cfg.autoEnableNewSessions),
+      hook: {
+        live: hs.live,
+        complete: hs.complete,
+        active: hs.active,
+        disk: guard,
+      },
+      warning: warningPayload,
+    },
+  }
+}
+
+async function status(ctx, invocation, tokens = []) {
+  const id = sessionIdOf(invocation)
+  if (!id) return { kind: 'error', text: '当前没有活动会话。' }
+  const { entry, defaults, hs, guard, warningPayload, json } = await buildStatusPayload(ctx, id)
   if (tokens[0]?.toLowerCase() === 'json') {
     return {
       kind: 'success',
-      text: JSON.stringify({
-        active: Boolean(entry),
-        mode: entry ? coerceMode(entry) : null,
-        defaults,
-        hook: {
-          live: hs.live,
-          complete: hs.complete,
-          active: hs.active,
-          disk: guard,
-        },
-        warning: warningPayload,
-      }),
+      text: JSON.stringify(json),
     }
   }
   const lines = []
@@ -2298,6 +2620,512 @@ async function handle(ctx, invocation) {
 }
 
 // ---------------------------------------------------------------------------
+// Silent Host HTTP API (avoids appending command/run & command/done into chat)
+// ---------------------------------------------------------------------------
+
+function authorityHostname(authority) {
+  if (typeof authority !== 'string') return ''
+  const raw = authority.trim().toLowerCase()
+  if (!raw) return ''
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']')
+    return end > 1 ? raw.slice(1, end) : ''
+  }
+  const colon = raw.lastIndexOf(':')
+  return colon > 0 && raw.indexOf(':') === colon ? raw.slice(0, colon) : raw
+}
+
+function isLoopbackHostname(hostname) {
+  if (!hostname) return false
+  return hostname === 'localhost' || hostname === '::1' || /^127(?:\.\d{1,3}){3}$/u.test(hostname)
+}
+
+function hostTrustedSet(ctx, webServer) {
+  const names = new Set()
+  const add = value => {
+    const name = authorityHostname(value)
+    if (name) names.add(name)
+  }
+  if (typeof webServer?.host === 'string') add(webServer.host)
+  const conn = service(ctx, 'connection')
+  if (Array.isArray(conn?.trustedHosts)) {
+    for (const entry of conn.trustedHosts) add(entry)
+  }
+  return names
+}
+
+function sendJsonResponse(response, statusCode, payload) {
+  response.writeHead(statusCode, {
+    'cache-control': 'no-store',
+    'content-type': 'application/json; charset=utf-8',
+  })
+  response.end(JSON.stringify(payload))
+}
+
+function allowIncognitoHttpRequest(request, response, trusted) {
+  const host = String(request?.headers?.host ?? '').trim()
+  const hostname = authorityHostname(host)
+  if (!host || !(isLoopbackHostname(hostname) || trusted.has(hostname))) {
+    sendJsonResponse(response, 403, { ok: false, error: 'cross-origin blocked' })
+    return false
+  }
+  const site = String(request?.headers?.['sec-fetch-site'] ?? '').toLowerCase()
+  if (site === 'cross-site') {
+    sendJsonResponse(response, 403, { ok: false, error: 'cross-origin blocked' })
+    return false
+  }
+  const origin = String(request?.headers?.origin ?? '').trim()
+  if (origin === 'null') {
+    sendJsonResponse(response, 403, { ok: false, error: 'cross-origin blocked' })
+    return false
+  }
+  if (origin) {
+    try {
+      if (new URL(origin).host.toLowerCase() !== host.toLowerCase()) {
+        sendJsonResponse(response, 403, { ok: false, error: 'cross-origin blocked' })
+        return false
+      }
+    } catch {
+      sendJsonResponse(response, 403, { ok: false, error: 'cross-origin blocked' })
+      return false
+    }
+  }
+  return true
+}
+
+async function readHttpJsonBody(request, maxBytes = 64 * 1024) {
+  const chunks = []
+  let size = 0
+  for await (const chunk of request) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    size += buf.length
+    if (size > maxBytes) throw new Error('request body too large')
+    chunks.push(buf)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8').trim()
+  if (!raw) return {}
+  return JSON.parse(raw)
+}
+
+function installHttpRoutes(ctx, ready) {
+  if (typeof ctx.inject !== 'function') return
+  ctx.inject(['webServer'], host => {
+    host.effect(() => {
+      if (!host.webServer || typeof host.webServer.register !== 'function') return () => {}
+      const dispose = host.webServer.register({
+        kind: 'prefix',
+        path: '/dsh-incognito/api',
+        handler: async (request, response) => {
+          const trusted = hostTrustedSet(ctx, host.webServer)
+          if (!allowIncognitoHttpRequest(request, response, trusted)) return
+          await ready
+          const method = String(request.method ?? 'GET').toUpperCase()
+          const parsedUrl = new URL(request.url || '/dsh-incognito/api', `http://${request.headers?.host || '127.0.0.1'}`)
+          const tail = parsedUrl.pathname.replace(/^\/dsh-incognito\/api\/?/u, '').replace(/\/+$/u, '')
+
+          if (method === 'GET' && (tail === '' || tail === 'status')) {
+            const sessionId = parsedUrl.searchParams.get('sessionId') || ''
+            const { json } = await buildStatusPayload(ctx, sessionId || undefined)
+            sendJsonResponse(response, 200, { ok: true, ...json })
+            return
+          }
+
+          if (method !== 'POST') {
+            response.writeHead(405, { allow: 'GET, POST', 'cache-control': 'no-store' })
+            response.end()
+            return
+          }
+
+          if (String(request.headers?.['x-dsh-incognito'] ?? '') !== '1') {
+            sendJsonResponse(response, 400, { ok: false, error: 'missing x-dsh-incognito header' })
+            return
+          }
+
+          let body
+          try {
+            body = await readHttpJsonBody(request)
+          } catch (error) {
+            sendJsonResponse(response, 400, { ok: false, error: String(error?.message ?? error) })
+            return
+          }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            sendJsonResponse(response, 400, { ok: false, error: 'invalid JSON body' })
+            return
+          }
+
+          if (tail === 'enable') {
+            const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+            const base = await readDefaultMode()
+            const mode = {
+              injectMemory: typeof body.injectMemory === 'boolean' ? body.injectMemory : base.injectMemory,
+              writeMemory: typeof body.writeMemory === 'boolean' ? body.writeMemory : base.writeMemory,
+              burnAfterRead: typeof body.burnAfterRead === 'boolean' ? body.burnAfterRead : base.burnAfterRead,
+            }
+            const result = await enableSession(ctx, { id: sessionId }, mode)
+            const statusPayload = (await buildStatusPayload(ctx, sessionId || undefined)).json
+            sendJsonResponse(response, result.kind === 'success' ? 200 : 400, {
+              ok: result.kind === 'success',
+              kind: result.kind,
+              text: result.text,
+              status: statusPayload,
+            })
+            return
+          }
+
+          if (tail === 'disable') {
+            const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
+            const result = await disableSession(
+              ctx,
+              { id: sessionId },
+              {
+                burnAfterRead: typeof body.burnAfterRead === 'boolean' ? body.burnAfterRead : undefined,
+                confirmed: body.confirm === true,
+              },
+            )
+            const statusPayload = (await buildStatusPayload(ctx, sessionId || undefined)).json
+            sendJsonResponse(response, result.kind === 'success' ? 200 : 400, {
+              ok: result.kind === 'success',
+              kind: result.kind,
+              text: result.text,
+              status: statusPayload,
+            })
+            return
+          }
+
+          if (tail === 'default') {
+            const patch = {}
+            if (typeof body.injectMemory === 'boolean') patch.injectMemory = body.injectMemory
+            if (typeof body.writeMemory === 'boolean') patch.writeMemory = body.writeMemory
+            if (typeof body.burnAfterRead === 'boolean') patch.burnAfterRead = body.burnAfterRead
+            if (typeof body.autoEnableNewSessions === 'boolean') patch.autoEnableNewSessions = body.autoEnableNewSessions
+            const { mode: saved, config: savedCfg, persisted } = await writeDefaultMode(patch)
+            if (!persisted) {
+              sendJsonResponse(response, 500, { ok: false, kind: 'error', text: `默认组合写入磁盘失败（${configPath()}），请检查目录权限。` })
+              return
+            }
+            sendJsonResponse(response, 200, {
+              ok: true,
+              kind: 'success',
+              text: `默认组合已保存：${describeMode(saved)}（新会话自动开启=${savedCfg.autoEnableNewSessions ? '开' : '关'}）`,
+              defaults: saved,
+              autoEnable: Boolean(savedCfg.autoEnableNewSessions),
+            })
+            return
+          }
+
+          sendJsonResponse(response, 404, { ok: false, error: 'unknown incognito api route' })
+        },
+      })
+      return () => {
+        try {
+          if (typeof dispose === 'function') dispose()
+        } catch {
+          /* ignore */
+        }
+      }
+    }, 'incognito http api')
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Generic Active Incognito Hiding (Visibility & Persistence Guards)
+// ---------------------------------------------------------------------------
+
+function installVisibilityGuards(ctx, ready) {
+  if (typeof ctx?.inject !== 'function') return
+
+  const safeInject = (deps, label, install) => {
+    try {
+      ctx.inject(deps, host => {
+        host.effect(() => {
+          const disposers = []
+          try {
+            install(host, disposers)
+          } catch {
+            /* optional DSH internal shape may differ across versions */
+          }
+          return () => {
+            for (const dispose of disposers.reverse()) {
+              try {
+                dispose()
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        }, label)
+      })
+    } catch {
+      /* never fail plugin load if optional service injection is unavailable */
+    }
+  }
+
+  // 1) Allowlist ONLY DSH's core sidebar session list (NOT sidebar search).
+  safeInject(['sessionController'], 'incognito sidebar allowlist', (host, disposers) => {
+    const sc = unwrap(host.sessionController)
+    if (!sc?.listState) return
+    patchMethod(
+      sc.listState,
+      'list',
+      orig => function incognitoAllowSidebarList(...args) {
+        return coreSidebarListAls.run(true, () => orig.apply(this, args))
+      },
+      disposers,
+    )
+  })
+
+  // 2) Filter sessionQuery inner delegates so pre-bound callers (dsh-context, search, reference, tools)
+  //    omit active incognito & burned sessions while active chat & deliverable cards keep working.
+  safeInject(['sessionQuery'], 'incognito sessionQuery guard', (host, disposers) => {
+    const sq = unwrap(host.sessionQuery)
+    if (!sq) return
+
+    if (sq._corpus && typeof sq._corpus === 'object') {
+      patchMethod(
+        sq._corpus,
+        'listSessions',
+        orig => async function incognitoFilterListSessions(...args) {
+          const records = await orig.apply(this, args)
+          if (!Array.isArray(records)) return records
+          const allowActive = Boolean(coreSidebarListAls.getStore())
+          return records.filter(rec => {
+            const id = rec?.header?.id ?? rec?.id
+            if (!id) return true
+            if (isBurned(id)) return false
+            if (!allowActive && entryFor(id) !== undefined) return false
+            return true
+          })
+        },
+        disposers,
+      )
+
+      patchMethod(
+        sq._corpus,
+        'projectMany',
+        orig => async function incognitoFilterProjectMany(sessionIds, project, signal, ...rest) {
+          if (signal?.aborted) signal.throwIfAborted?.()
+          if (!Array.isArray(sessionIds)) return orig.call(this, sessionIds, project, signal, ...rest)
+          const uniqueIds = [...new Set(sessionIds)]
+          const hidden = new Set()
+          const allowed = []
+          for (const id of uniqueIds) {
+            if (isIncognitoOrBurned(id)) hidden.add(id)
+            else allowed.push(id)
+          }
+          if (hidden.size === 0) return orig.call(this, sessionIds, project, signal, ...rest)
+          const allowedResults = allowed.length > 0
+            ? await orig.call(this, allowed, project, signal, ...rest)
+            : []
+          const byId = new Map()
+          for (const item of allowedResults ?? []) {
+            if (item && typeof item.sessionId === 'string') byId.set(item.sessionId, item)
+          }
+          return uniqueIds.map(id =>
+            hidden.has(id)
+              ? { sessionId: id, status: 'rejected', reason: sessionNotFoundError(id) }
+              : byId.get(id),
+          )
+        },
+        disposers,
+      )
+
+      patchMethod(
+        sq._corpus,
+        'load',
+        orig => async function incognitoGuardCorpusLoad(sessionId, ...rest) {
+          if (isBurned(sessionId)) throw sessionNotFoundError(sessionId)
+          if (entryFor(sessionId) !== undefined && !allowActiveIncognitoLoadAls.getStore()) {
+            throw sessionNotFoundError(sessionId)
+          }
+          return orig.call(this, sessionId, ...rest)
+        },
+        disposers,
+      )
+    }
+
+    // SQLite FTS5 reconciliation & indexing suppression for active incognito & burned sessions.
+    patchMethod(
+      sq,
+      '_observeStable',
+      orig => async function incognitoFilterObserveStable(...args) {
+        const obs = await orig.apply(this, args)
+        if (obs && typeof obs === 'object') {
+          if (obs.persisted instanceof Map) {
+            for (const id of [...obs.persisted.keys()]) {
+              if (isIncognitoOrBurned(id)) obs.persisted.delete(id)
+            }
+          }
+          if (obs.live instanceof Map) {
+            for (const id of [...obs.live.keys()]) {
+              if (isIncognitoOrBurned(id)) obs.live.delete(id)
+            }
+          }
+        }
+        return obs
+      },
+      disposers,
+    )
+
+    patchMethod(
+      sq,
+      '_replacePersistedSession',
+      orig => function incognitoSkipReplacePersisted(entry, ...rest) {
+        const id = entry?.header?.id ?? entry?.id
+        if (isIncognitoOrBurned(id)) return
+        return orig.call(this, entry, ...rest)
+      },
+      disposers,
+    )
+
+    patchMethod(
+      sq,
+      '_replaceLiveSession',
+      orig => function incognitoSkipReplaceLive(entry, ...rest) {
+        const id = entry?.header?.id ?? entry?.id
+        if (isIncognitoOrBurned(id)) return
+        return orig.call(this, entry, ...rest)
+      },
+      disposers,
+    )
+
+    // Allow readEvent for active incognito ONLY when NOT triggered by a cross-session agent initiator.
+    const readEventKey = typeof sq._readEvent === 'function' ? '_readEvent' : 'readEvent'
+    patchMethod(
+      sq,
+      readEventKey,
+      orig => async function incognitoGuardReadEvent(first, ...rest) {
+        const sessionId = typeof first === 'string' ? first : first?.sessionId
+        if (isBurned(sessionId)) throw sessionNotFoundError(sessionId)
+        if (entryFor(sessionId) !== undefined) {
+          const agentsSvc = unwrap(service(ctx, 'agents'))
+          const init = typeof agentsSvc?.currentInitiator === 'function' ? agentsSvc.currentInitiator() : undefined
+          if (init && init.id && init.id !== sessionId) {
+            throw sessionNotFoundError(sessionId)
+          }
+          return allowActiveIncognitoLoadAls.run(true, () => orig.call(this, first, ...rest))
+        }
+        return orig.call(this, first, ...rest)
+      },
+      disposers,
+    )
+
+    // Defense-in-depth on direct surface/event readers (covers both pre-bound via _corpus.load and direct calls).
+    for (const methodName of ['readSession', 'listEvents', 'filterEvents', 'readSurface', 'traceEvent']) {
+      patchMethod(
+        sq,
+        methodName,
+        orig => async function incognitoGuardDirectRead(first, ...rest) {
+          const sessionId = typeof first === 'string' ? first : first?.sessionId
+          if (isIncognitoOrBurned(sessionId)) throw sessionNotFoundError(sessionId)
+          return orig.call(this, first, ...rest)
+        },
+        disposers,
+      )
+    }
+
+    // Keep active incognito observable for core chat UI; reject burned sessions immediately.
+    if (sq._observations && typeof sq._observations === 'object') {
+      for (const methodName of ['read', 'inspect']) {
+        patchMethod(
+          sq._observations,
+          methodName,
+          orig => async function incognitoGuardObservation(sessionId, ...rest) {
+            if (isBurned(sessionId)) throw sessionNotFoundError(sessionId)
+            return orig.call(this, sessionId, ...rest)
+          },
+          disposers,
+        )
+      }
+    }
+  })
+
+  // 3) Guard sessionProjectionCache: never write projcache rows for incognito/burned,
+  //    and return undefined on cold reads outside core sidebar list.
+  safeInject(['sessionProjectionCache'], 'incognito sessionProjectionCache guard', (host, disposers) => {
+    const spc = unwrap(host.sessionProjectionCache)
+    if (!spc) return
+
+    patchMethod(
+      spc,
+      'write',
+      orig => async function incognitoSkipProjCacheWrite(session, ...rest) {
+        const id = session?.id
+        if (isIncognitoOrBurned(id)) {
+          try {
+            this?.markClean?.(session)
+          } catch {
+            /* ignore */
+          }
+          return
+        }
+        return orig.call(this, session, ...rest)
+      },
+      disposers,
+    )
+
+    patchMethod(
+      spc,
+      'put',
+      orig => async function incognitoSkipProjCachePut(id, ...rest) {
+        if (isIncognitoOrBurned(id)) return
+        return orig.call(this, id, ...rest)
+      },
+      disposers,
+    )
+
+    patchMethod(
+      spc,
+      'cachedSnapshot',
+      orig => function incognitoGuardCachedSnapshot(meta, ...rest) {
+        const id = meta?.id
+        if (isBurned(id) || (entryFor(id) !== undefined && !coreSidebarListAls.getStore())) {
+          return undefined
+        }
+        return orig.call(this, meta, ...rest)
+      },
+      disposers,
+    )
+
+    patchMethod(
+      spc,
+      'cachedPredecessorTitle',
+      orig => function incognitoGuardCachedPredecessorTitle(meta, ...rest) {
+        const id = meta?.id
+        if (isBurned(id) || (entryFor(id) !== undefined && !coreSidebarListAls.getStore())) {
+          return undefined
+        }
+        return orig.call(this, meta, ...rest)
+      },
+      disposers,
+    )
+  })
+
+  // 4) Suppress auto-titling in sessionTitle (keep manual rename() intact).
+  safeInject(['sessionTitle'], 'incognito sessionTitle guard', (host, disposers) => {
+    const st = unwrap(host.sessionTitle)
+    if (!st) return
+    for (const methodName of ['onUserMessage', 'ensureFallback', 'startPending']) {
+      patchMethod(
+        st,
+        methodName,
+        orig => function incognitoSkipAutoTitle(session, ...rest) {
+          if (isIncognitoOrBurned(session?.id)) return
+          return orig.call(this, session, ...rest)
+        },
+        disposers,
+      )
+    }
+  })
+
+  // 5) Safe startup sweep for orphaned session_projcache entries of previously burned sessions.
+  safeInject(['storageDomain'], 'incognito orphan projcache sweep', () => {
+    Promise.resolve(ready)
+      .then(() => sweepBurnedOrphans(ctx))
+      .catch(() => {})
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Plugin entry
 // ---------------------------------------------------------------------------
 
@@ -2312,7 +3140,34 @@ export function apply(ctx) {
   const ready = hydrateRuntimeState(ctx).catch(() => {})
 
   // Only clear timers on plugin dispose — never burn active sessions on plugin reload/disable/update!
-  ctx.effect(() => () => clearAllRetryTimers(), 'incognito retry timers')
+  ctx.effect(() => () => {
+    clearAllRetryTimers()
+    activeAgents.clear()
+  }, 'incognito retry timers')
+
+  // Guard commands.appendLifecycle so slash-command burn (/incognito off confirm, /incognito burn now)
+  // does not throw when dsh-commands tries to append command/done after the session has been detached.
+  ctx.effect(() => {
+    const disposers = []
+    const cmds = unwrap(ctx.commands)
+    patchMethod(
+      cmds,
+      'appendLifecycle',
+      orig => function incognitoSkipBurnedCommandDone(session, type, data, ...rest) {
+        if (type === 'command/done' && isBurned(session?.id)) {
+          return Object.freeze({ seq: -1, time: Date.now(), type, data })
+        }
+        return orig.call(this, session, type, data, ...rest)
+      },
+      disposers,
+    )
+    return () => {
+      for (const dispose of disposers.reverse()) dispose()
+    }
+  }, 'incognito command lifecycle guard')
+
+  installVisibilityGuards(ctx, ready)
+  installHttpRoutes(ctx, ready)
 
   ctx.effect(
     () =>
@@ -2362,6 +3217,7 @@ export function apply(ctx) {
     await ready
     const agent = payload?.agent
     const session = agent?.session
+    if (session?.id && agent) activeAgents.set(session.id, agent)
     if (session?.id && !entryFor(session.id)) await syncSessionsFromDiskIfChanged()
     const entry = entryFor(session?.id) ?? entryFor(parentSessionIdOf(session))
     if (entry) installHint(ctx, agent, entry)
@@ -2369,6 +3225,8 @@ export function apply(ctx) {
 
   ctx.on('agent/disposed', payload => {
     const agent = payload?.agent
+    const id = agent?.session?.id
+    if (id && activeAgents.get(id) === agent) activeAgents.delete(id)
     if (agent) dropHint(agent)
   }, { global: true })
 
@@ -2386,15 +3244,21 @@ export function apply(ctx) {
   }, { global: true })
 
   // On workspace archive: burn if burn=on; keep burn=off entries intact so unarchived sessions stay incognito.
+  // Defer burn onto the next tick so WorkspaceRegistry.archiveSession finishes its enqueueOperation lock
+  // before burn calls ws.detachSession / unpinSession / unarchiveSession (avoids deadlock).
   ctx.on('workspace/session-archived', request => {
     const id = request?.sessionId
     if (!id || burning.has(id)) return
     const entry = entryFor(id)
     if (!entry) return
     if (entry.burnAfterRead === true) {
-      return burn(ctx, id, 'archived').catch(error =>
-        audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`),
-      )
+      markBurned(id)
+      setImmediate(() => {
+        burn(ctx, id, 'archived').catch(error =>
+          audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`),
+        )
+      })
+      return
     }
     setOwnedSession(id, { ...entry, archivedAt: Date.now() })
     return Promise.all([

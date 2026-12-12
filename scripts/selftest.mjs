@@ -463,7 +463,7 @@ await check('项目目录本身保留', () => {
   assert.ok(projectLeft, '项目目录被删除了')
 })
 
-await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 8 处守卫且移除旧 autoEnable', async () => {
+await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 10 处守卫且移除旧 autoEnable', async () => {
   const simFile = join(root, 'sim-old-patched-dsh.mjs')
   const oldPatched = [
     'export function apply(ctx) {',
@@ -473,10 +473,19 @@ await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 
     '\t\treturn { status: 200, body: {} };',
     '\t}',
     '\tfunction sessionState(session) {',
+    '\t\tconst cwd = "";',
     '\t\tconst current = {};',
     '\t\t\t// [dsh-incognito] A memory-write-off session never registers on the daemon.',
     '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }',
-    '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {});',
+    '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
+    '\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+    '\t\t\t\t\tsessionId: session.id,',
+    '\t\t\t\t\tcwd,',
+    '\t\t\t\t\tproject: current.project,',
+    '\t\t\t\t\tagentId: "dsh"',
+    '\t\t\t\t})).body.context);',
+    '\t\t\t});',
+    '\t\t\tcurrent.ready = current.tail;',
     '\t}',
     '\tfunction observe(session, state, event, hookType, data) {',
     '\t\t// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write.',
@@ -487,10 +496,17 @@ await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 
     '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
     '\t}',
     '\tctx.on("session/created", sessionState);',
+    '\tctx.on("session/disposed", (session) => {',
+    '\t\tdisposed.add(session);',
+    '\t\tconst state = states.get(session.id);',
+    '\t\tif (state) finish(session.id, state);',
+    '\t});',
     '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {',
     '\t\t// [dsh-incognito] Memory-in-off sessions receive no saved-memory context.',
     '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
     '\t\tconst decision = await next();',
+    '\t\tconst state = sessionState(agent.session);',
+    '\t\tawait state.ready;',
     '\t\treturn decision;',
     '\t});',
     '\tconst drain = () => {',
@@ -509,8 +525,17 @@ await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 
   const upgraded = await readFile(simFile, 'utf8')
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Runtime handshake/u)
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Auto-enable only on genuinely new session creation/u)
+  assert.match(upgraded, /\/\/ \[dsh-incognito\] Defer \/session\/start until the first non-incognito observation or step\./u)
+  assert.match(upgraded, /\/\/ \[dsh-incognito\] Trigger lazy \/session\/start on first non-incognito agent step\./u)
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Never drain spooled records/u)
+  assert.match(upgraded, /\/\/ \[dsh-incognito\] End non-incognito sessions when archived in DSH workspace\./u)
   assert.equal(upgraded.includes('globalThis.__DSH_INCOGNITO__?.autoEnable === true'), false, '旧版 sessionState 内联 autoEnable 未清除')
+  const checkOut = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--check', '--file', simFile], {
+    encoding: 'utf8',
+  })
+  assert.match(checkOut, /结论：守卫齐全/u, `升级后 --check 应报告守卫齐全，实际：${checkOut}`)
+  const okGuards = checkOut.split('\n').filter(line => line.includes('✔')).length
+  assert.equal(okGuards, 10, `升级后 --check 应有 10 处守卫就位，实际 ${okGuards}：\n${checkOut}`)
 })
 
 await check('问题#4 patch-agentmemory.mjs 同步发现 PNPM_HOME 与 NVM_SYMLINK 下的 dsh.mjs', async () => {
@@ -1206,6 +1231,762 @@ await check('收口#3 运行期跨进程实时感知：另一进程新写入的 
   }
 })
 
+await check('新会话与静默 HTTP API：/dsh-incognito/api 支持无日志读写、burn 二次确认与 CSRF/跨源拦截', async () => {
+  const routes = []
+  const webServer = {
+    host: '127.0.0.1',
+    register(spec) {
+      routes.push(spec)
+      return () => {
+        const idx = routes.indexOf(spec)
+        if (idx >= 0) routes.splice(idx, 1)
+      }
+    },
+  }
+  const hostHttp = makeContext(services)
+  hostHttp.ctx.inject = (deps, cb) => {
+    if (Array.isArray(deps) && deps.includes('webServer')) {
+      cb({ ...hostHttp.ctx, webServer })
+    }
+  }
+  plugin.apply(hostHttp.ctx)
+  await sleep(60)
+  assert.equal(routes.length, 1, '未注册 /dsh-incognito/api 前缀路由')
+  const route = routes[0]
+  assert.equal(route.path, '/dsh-incognito/api')
+
+  const invoke = async (method, url, { headers = {}, body } = {}) => {
+    const chunks = body !== undefined ? [Buffer.from(JSON.stringify(body), 'utf8')] : []
+    const req = {
+      method,
+      url,
+      headers: { host: '127.0.0.1:43120', ...headers },
+      async *[Symbol.asyncIterator]() {
+        for (const c of chunks) yield c
+      },
+    }
+    let statusCode = 0
+    let raw = ''
+    const res = {
+      writeHead(code) { statusCode = code },
+      end(chunk) { if (chunk) raw += String(chunk) },
+    }
+    await route.handler(req, res)
+    return { statusCode, data: raw ? JSON.parse(raw) : null }
+  }
+
+  // Cross-origin & missing custom header rejected
+  const badOrigin = await invoke('GET', '/dsh-incognito/api/status?sessionId=sess-http-1', {
+    headers: { origin: 'https://evil.example' },
+  })
+  assert.equal(badOrigin.statusCode, 403, '未拦截跨源 Origin 请求')
+  const noHeader = await invoke('POST', '/dsh-incognito/api/enable', {
+    body: { sessionId: 'sess-http-1', injectMemory: false, writeMemory: false, burnAfterRead: true },
+  })
+  assert.equal(noHeader.statusCode, 400, 'POST 缺少 X-DSH-Incognito 请求头应被拒绝')
+
+  // Status -> Enable -> Disable (burn confirm guard) -> Disable (burn=off)
+  const st0 = await invoke('GET', '/dsh-incognito/api/status?sessionId=sess-http-1')
+  assert.equal(st0.statusCode, 200)
+  assert.equal(st0.data.active, false)
+
+  const en = await invoke('POST', '/dsh-incognito/api/enable', {
+    headers: { 'x-dsh-incognito': '1' },
+    body: { sessionId: 'sess-http-1', injectMemory: false, writeMemory: false, burnAfterRead: true },
+  })
+  assert.equal(en.statusCode, 200)
+  assert.equal(en.data.ok, true)
+  assert.equal(en.data.status.active, true)
+  assert.equal(registry('sess-http-1')?.writeMemory, false)
+
+  const disBlocked = await invoke('POST', '/dsh-incognito/api/disable', {
+    headers: { 'x-dsh-incognito': '1' },
+    body: { sessionId: 'sess-http-1' },
+  })
+  assert.equal(disBlocked.statusCode, 400, 'burn=on 未传 confirm 时 HTTP disable 应拒绝直接删除')
+
+  const disKeep = await invoke('POST', '/dsh-incognito/api/disable', {
+    headers: { 'x-dsh-incognito': '1' },
+    body: { sessionId: 'sess-http-1', burnAfterRead: false },
+  })
+  assert.equal(disKeep.statusCode, 200)
+  assert.equal(registry('sess-http-1'), undefined)
+
+  // Default autoEnable toggle via HTTP
+  const defOn = await invoke('POST', '/dsh-incognito/api/default', {
+    headers: { 'x-dsh-incognito': '1' },
+    body: { autoEnableNewSessions: true },
+  })
+  assert.equal(defOn.statusCode, 200)
+  assert.equal(defOn.data.autoEnable, true)
+  await invoke('POST', '/dsh-incognito/api/default', {
+    headers: { 'x-dsh-incognito': '1' },
+    body: { injectMemory: false, writeMemory: false, burnAfterRead: true, autoEnableNewSessions: false },
+  })
+
+  await hostHttp.disposeAll()
+  assert.equal(routes.length, 0, 'dispose 后未卸载 /dsh-incognito/api 路由')
+})
+
+await check('前端 client.js 同时注册活跃顶栏 utilities 与新会话空白页 hero.options 双插槽', async () => {
+  const clientCode = await readFile(join(packageRoot, 'client.js'), 'utf8')
+  assert.match(clientCode, /conversation\.session\.header\.utilities/u, 'client.js 缺少活跃会话顶栏插槽')
+  assert.match(clientCode, /conversation\.hero\.options/u, 'client.js 缺少新会话空白页插槽')
+  assert.match(clientCode, /\/dsh-incognito\/api\/status/u, 'client.js 未使用静默 HTTP 状态接口')
+  assert.match(clientCode, /data-conversation-header-corner/u, 'client.js 缺少新会话右上角定位对齐逻辑')
+})
+
+await check('Phase A 通用隐藏（sessionQuery）：侧边栏 listState.list 可见活跃无痕会话，dsh-context/外部/搜索/投影/事件读取全屏蔽，卸载时完整还原', async () => {
+  const CORDIS_ORIG = Symbol.for('cordis.original')
+  const wrapProxy = target => new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (prop === CORDIS_ORIG) return obj
+      return Reflect.get(obj, prop, receiver)
+    },
+  })
+
+  const normalId = 'sess-vis-normal'
+  const incogId = 'sess-vis-incog'
+  const burnedId = 'sess-vis-burned'
+  const allRecords = [
+    { header: { id: normalId }, live: true, persisted: true },
+    { header: { id: incogId }, live: true, persisted: true },
+    { header: { id: burnedId }, live: false, persisted: true },
+  ]
+
+  const replacedPersisted = []
+  const replacedLive = []
+  let currentInitiator = undefined
+
+  const sqRaw = {
+    _corpus: {
+      async listSessions() {
+        return allRecords.map(r => ({ ...r }))
+      },
+      async projectMany(sessionIds, project) {
+        return [...new Set(sessionIds)].map(id => ({
+          sessionId: id,
+          status: 'fulfilled',
+          value: project({ header: { id }, events: [] }),
+        }))
+      },
+      async load(sessionId) {
+        return { header: { id: sessionId }, inheritedEventCount: 0, events: [{ seq: 0, type: 'user/message' }] }
+      },
+    },
+    _observations: {
+      cache: new Map([[normalId, {}], [incogId, {}], [burnedId, {}]]),
+      async read(sessionId) {
+        return { sessionId, ok: true }
+      },
+      async inspect(sessionId, fn) {
+        return fn({ id: sessionId })
+      },
+    },
+    async listSessions(signal) {
+      return this._corpus.listSessions(signal)
+    },
+    async readSession(sessionId) {
+      return this._corpus.load(sessionId)
+    },
+    async listEvents(sessionId) {
+      return (await this._corpus.load(sessionId)).events
+    },
+    async filterEvents(sessionId) {
+      return (await this._corpus.load(sessionId)).events
+    },
+    async readSurface(sessionId) {
+      return { session: (await this._corpus.load(sessionId)).header }
+    },
+    async traceEvent(req) {
+      return { session: (await this._corpus.load(req.sessionId)).header }
+    },
+    async readEvent(req, signal) {
+      return this._readEvent(req.sessionId, req.seq, 0, 0, signal)
+    },
+    async _readEvent(sessionId, seq) {
+      const loaded = await this._corpus.load(sessionId)
+      return { session: loaded.header, target: loaded.events[seq] ?? null }
+    },
+    async _observeStable() {
+      return {
+        persistenceBinding: {},
+        persisted: new Map([[normalId, { header: { id: normalId } }], [incogId, { header: { id: incogId } }], [burnedId, { header: { id: burnedId } }]]),
+        live: new Map([[normalId, { header: { id: normalId } }], [incogId, { header: { id: incogId } }], [burnedId, { header: { id: burnedId } }]]),
+      }
+    },
+    _replacePersistedSession(entry) {
+      replacedPersisted.push(entry.header.id)
+    },
+    _replaceLiveSession(entry) {
+      replacedLive.push(entry.header.id)
+    },
+  }
+
+  // Simulate dsh-context pre-binding sessionQuery.listSessions BEFORE dsh-incognito loads!
+  const preBoundDshContextList = sqRaw.listSessions.bind(sqRaw)
+
+  const scRaw = {
+    listState: {
+      async list(signal) {
+        return sqRaw.listSessions(signal)
+      },
+      async search(signal) {
+        return sqRaw.listSessions(signal)
+      },
+    },
+  }
+
+  const origListSessions = sqRaw._corpus.listSessions
+  const origProjectMany = sqRaw._corpus.projectMany
+  const origLoad = sqRaw._corpus.load
+  const origObserveStable = sqRaw._observeStable
+  const origScList = scRaw.listState.list
+
+  const visServices = {
+    ...services,
+    sessionController: wrapProxy(scRaw),
+    sessionQuery: wrapProxy(sqRaw),
+    agents: wrapProxy({ currentInitiator: () => currentInitiator }),
+  }
+  const hostVis = makeContext(visServices)
+  hostVis.ctx.inject = (deps, cb) => {
+    const injected = { ...hostVis.ctx }
+    for (const dep of deps) {
+      if (visServices[dep] === undefined) return
+      injected[dep] = visServices[dep]
+    }
+    cb(injected)
+  }
+
+  plugin.apply(hostVis.ctx)
+  await sleep(50)
+
+  globalThis.__DSH_INCOGNITO__.map.set(incogId, { injectMemory: false, writeMemory: false, burnAfterRead: true, since: Date.now() })
+  globalThis.__DSH_INCOGNITO__.burned.add(burnedId)
+
+  try {
+    // 1) Core sidebar listState.list sees normal + active incognito, omits burned
+    const sidebarRows = await scRaw.listState.list()
+    assert.deepEqual(sidebarRows.map(r => r.header.id), [normalId, incogId], '侧边栏 listState.list 应保留活跃无痕会话并隐藏已焚毁会话')
+
+    // 2) Sidebar search & pre-bound dsh-context listSessions omit BOTH active incognito and burned
+    const searchRows = await scRaw.listState.search()
+    assert.deepEqual(searchRows.map(r => r.header.id), [normalId], '侧边栏 search 不应返回活跃无痕或已焚毁会话')
+    const externalRows = await preBoundDshContextList()
+    assert.deepEqual(externalRows.map(r => r.header.id), [normalId], '预绑定 dsh-context listSessions 必须屏蔽活跃无痕与已焚毁会话')
+
+    // 3) projectMany rejects incognito & burned with SESSION_QUERY_SESSION_NOT_FOUND
+    const projected = await sqRaw._corpus.projectMany([normalId, incogId, burnedId], s => s.header.id)
+    assert.equal(projected[0].status, 'fulfilled')
+    assert.equal(projected[1].status, 'rejected')
+    assert.equal(projected[1].reason.code, 'SESSION_QUERY_SESSION_NOT_FOUND')
+    assert.equal(projected[2].status, 'rejected')
+    assert.equal(projected[2].reason.code, 'SESSION_QUERY_SESSION_NOT_FOUND')
+
+    // 4) _corpus.load / readSession / listEvents / filterEvents / readSurface / traceEvent reject incognito & burned
+    for (const [label, fn] of [
+      ['load', () => sqRaw._corpus.load(incogId)],
+      ['readSession', () => sqRaw.readSession(incogId)],
+      ['listEvents', () => sqRaw.listEvents(incogId)],
+      ['filterEvents', () => sqRaw.filterEvents(incogId)],
+      ['readSurface', () => sqRaw.readSurface(incogId)],
+      ['traceEvent', () => sqRaw.traceEvent({ sessionId: incogId, seq: 0 })],
+      ['burned load', () => sqRaw._corpus.load(burnedId)],
+    ]) {
+      await assert.rejects(fn, err => err?.code === 'SESSION_QUERY_SESSION_NOT_FOUND', `${label} 应以 SESSION_QUERY_SESSION_NOT_FOUND 拒绝`)
+    }
+    const normalLoaded = await sqRaw._corpus.load(normalId)
+    assert.equal(normalLoaded.header.id, normalId)
+
+    // 5) readEvent allows active incognito for UI/same-session, rejects cross-session agent, always rejects burned
+    currentInitiator = undefined
+    const uiDeliverable = await sqRaw.readEvent({ sessionId: incogId, seq: 0 })
+    assert.equal(uiDeliverable.session.id, incogId, 'UI 交付卡片 readEvent 应对本无痕会话保持可用')
+    currentInitiator = { id: incogId }
+    const sameSessRead = await sqRaw.readEvent({ sessionId: incogId, seq: 0 })
+    assert.equal(sameSessRead.session.id, incogId)
+    currentInitiator = { id: normalId }
+    await assert.rejects(() => sqRaw.readEvent({ sessionId: incogId, seq: 0 }), err => err?.code === 'SESSION_QUERY_SESSION_NOT_FOUND', '跨会话代理调用 readEvent 应被拒绝')
+    currentInitiator = undefined
+    await assert.rejects(() => sqRaw.readEvent({ sessionId: burnedId, seq: 0 }), err => err?.code === 'SESSION_QUERY_SESSION_NOT_FOUND', '已焚毁会话 readEvent 应被拒绝')
+
+    // 6) _observations.read / inspect keep active incognito working, reject burned
+    const obsIncog = await sqRaw._observations.read(incogId)
+    assert.equal(obsIncog.sessionId, incogId)
+    const inspIncog = await sqRaw._observations.inspect(incogId, s => s.id)
+    assert.equal(inspIncog, incogId)
+    await assert.rejects(() => sqRaw._observations.read(burnedId), err => err?.code === 'SESSION_QUERY_SESSION_NOT_FOUND')
+    await assert.rejects(() => sqRaw._observations.inspect(burnedId, s => s.id), err => err?.code === 'SESSION_QUERY_SESSION_NOT_FOUND')
+
+    // 7) _observeStable strips incognito & burned; _replacePersistedSession / _replaceLiveSession no-op
+    const stable = await sqRaw._observeStable()
+    assert.deepEqual([...stable.persisted.keys()], [normalId], '_observeStable.persisted 应剔除无痕与已焚毁会话')
+    assert.deepEqual([...stable.live.keys()], [normalId], '_observeStable.live 应剔除无痕与已焚毁会话')
+    sqRaw._replacePersistedSession({ header: { id: incogId } })
+    sqRaw._replacePersistedSession({ header: { id: burnedId } })
+    sqRaw._replacePersistedSession({ header: { id: normalId } })
+    sqRaw._replaceLiveSession({ header: { id: incogId } })
+    sqRaw._replaceLiveSession({ header: { id: burnedId } })
+    sqRaw._replaceLiveSession({ header: { id: normalId } })
+    assert.deepEqual(replacedPersisted, [normalId], '_replacePersistedSession 不应写入无痕或已焚毁会话')
+    assert.deepEqual(replacedLive, [normalId], '_replaceLiveSession 不应写入无痕或已焚毁会话')
+
+    // 8) Dispose restores every wrapper cleanly
+    await hostVis.disposeAll()
+    assert.equal(sqRaw._corpus.listSessions, origListSessions, 'dispose 后未还原 _corpus.listSessions')
+    assert.equal(sqRaw._corpus.projectMany, origProjectMany, 'dispose 后未还原 _corpus.projectMany')
+    assert.equal(sqRaw._corpus.load, origLoad, 'dispose 后未还原 _corpus.load')
+    assert.equal(sqRaw._observeStable, origObserveStable, 'dispose 后未还原 _observeStable')
+    assert.equal(scRaw.listState.list, origScList, 'dispose 后未还原 sc.listState.list')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(incogId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnedId)
+  }
+})
+
+await check('Phase A 缓存与标题守卫：sessionProjectionCache 禁写与冷读屏蔽、enableSession 删旧缓存、sessionTitle 禁自动命名且保留手动 rename', async () => {
+  const CORDIS_ORIG = Symbol.for('cordis.original')
+  const wrapProxy = target => new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (prop === CORDIS_ORIG) return obj
+      return Reflect.get(obj, prop, receiver)
+    },
+  })
+
+  const normalId = 'sess-cache-normal'
+  const incogId = 'sess-cache-incog'
+  const burnedId = 'sess-cache-burned'
+
+  const writes = []
+  const puts = []
+  const cleaned = []
+  const deletedDomainRows = []
+  const titleEvents = []
+
+  const spcRaw = {
+    markClean(session) {
+      cleaned.push(session?.id)
+    },
+    async write(session) {
+      writes.push(session?.id)
+    },
+    async put(id) {
+      puts.push(id)
+    },
+    cachedSnapshot(meta) {
+      return { id: meta?.id, title: 'cached' }
+    },
+    cachedPredecessorTitle(meta) {
+      return { id: meta?.id, title: 'pred' }
+    },
+  }
+  const stRaw = {
+    onUserMessage(session) {
+      titleEvents.push(`user:${session?.id}`)
+    },
+    ensureFallback(session) {
+      titleEvents.push(`fallback:${session?.id}`)
+    },
+    startPending(session) {
+      titleEvents.push(`pending:${session?.id}`)
+    },
+    rename(session, nextTitle) {
+      titleEvents.push(`rename:${session?.id}:${nextTitle}`)
+      return nextTitle
+    },
+  }
+  const scRaw = {
+    listState: {
+      async list() {
+        return {
+          incogSnap: spcRaw.cachedSnapshot({ id: incogId }),
+          burnedSnap: spcRaw.cachedSnapshot({ id: burnedId }),
+          incogPred: spcRaw.cachedPredecessorTitle({ id: incogId }),
+        }
+      },
+    },
+  }
+  const storageDomain = {
+    get(name) {
+      if (name !== 'session_projcache') return undefined
+      return {
+        table(tableName) {
+          if (tableName !== 'sessions') return undefined
+          return {
+            async delete(id) {
+              deletedDomainRows.push(id)
+            },
+          }
+        },
+      }
+    },
+  }
+
+  const origSpcWrite = spcRaw.write
+  const origStOnUser = stRaw.onUserMessage
+
+  const cacheServices = {
+    ...services,
+    sessionController: wrapProxy(scRaw),
+    sessionProjectionCache: wrapProxy(spcRaw),
+    sessionTitle: wrapProxy(stRaw),
+    storageDomain: wrapProxy(storageDomain),
+  }
+  const hostCache = makeContext(cacheServices)
+  hostCache.ctx.inject = (deps, cb) => {
+    const injected = { ...hostCache.ctx }
+    for (const dep of deps) {
+      if (cacheServices[dep] === undefined) return
+      injected[dep] = cacheServices[dep]
+    }
+    cb(injected)
+  }
+
+  plugin.apply(hostCache.ctx)
+  await sleep(50)
+  const cmdCache = hostCache.commands.get('incognito')
+
+  globalThis.__DSH_INCOGNITO__.burned.add(burnedId)
+  try {
+    // Enabling incognito deletes pre-existing session_projcache row via storageDomain
+    await cmdCache.handler({
+      commandId: 'test',
+      rawInput: 'on inject=off write=off burn=off',
+      signal: new AbortController().signal,
+      agent: { session: { id: incogId, header: { cwd: root } }, ctx: hostCache.ctx },
+    })
+    assert.equal(deletedDomainRows.includes(incogId), true, '开启无痕时未通过 storageDomain 删除预存 session_projcache 行')
+
+    // Projection cache write & put blocked for incognito and burned, allowed for normal
+    await spcRaw.write({ id: incogId })
+    await spcRaw.write({ id: burnedId })
+    await spcRaw.write({ id: normalId })
+    await spcRaw.put(incogId, {}, {})
+    await spcRaw.put(burnedId, {}, {})
+    await spcRaw.put(normalId, {}, {})
+    assert.deepEqual(writes, [normalId], 'sessionProjectionCache.write 不应写入无痕或已焚毁会话')
+    assert.deepEqual(puts, [normalId], 'sessionProjectionCache.put 不应写入无痕或已焚毁会话')
+    assert.deepEqual(cleaned, [incogId, burnedId], '跳过 write 时应对无痕/已焚毁会话调用 markClean')
+
+    // Cold reads return undefined outside sidebar list; inside sidebar list active incognito allowed, burned still undefined
+    assert.equal(spcRaw.cachedSnapshot({ id: incogId }), undefined, '外部 cachedSnapshot 不应返回活跃无痕会话')
+    assert.equal(spcRaw.cachedPredecessorTitle({ id: incogId }), undefined, '外部 cachedPredecessorTitle 不应返回活跃无痕会话')
+    assert.equal(spcRaw.cachedSnapshot({ id: burnedId }), undefined)
+    assert.ok(spcRaw.cachedSnapshot({ id: normalId }))
+
+    const inSidebar = await scRaw.listState.list()
+    assert.ok(inSidebar.incogSnap, '侧边栏 list 内部 cachedSnapshot 应保留活跃无痕会话')
+    assert.ok(inSidebar.incogPred, '侧边栏 list 内部 cachedPredecessorTitle 应保留活跃无痕会话')
+    assert.equal(inSidebar.burnedSnap, undefined, '侧边栏 list 内部 cachedSnapshot 仍应屏蔽已焚毁会话')
+
+    // sessionTitle suppresses auto-titling for incognito & burned while keeping manual rename() working
+    stRaw.onUserMessage({ id: incogId })
+    stRaw.ensureFallback({ id: incogId })
+    stRaw.startPending({ id: incogId })
+    stRaw.onUserMessage({ id: burnedId })
+    stRaw.ensureFallback({ id: burnedId })
+    stRaw.startPending({ id: burnedId })
+    stRaw.onUserMessage({ id: normalId })
+    stRaw.ensureFallback({ id: normalId })
+    stRaw.startPending({ id: normalId })
+    stRaw.rename({ id: incogId }, 'Manual Title')
+    assert.deepEqual(titleEvents, [
+      `user:${normalId}`,
+      `fallback:${normalId}`,
+      `pending:${normalId}`,
+      `rename:${incogId}:Manual Title`,
+    ], `sessionTitle 自动命名拦截异常：${JSON.stringify(titleEvents)}`)
+
+    await cmdCache.handler({
+      commandId: 'test',
+      rawInput: 'off burn=off',
+      signal: new AbortController().signal,
+      agent: { session: { id: incogId, header: { cwd: root } }, ctx: hostCache.ctx },
+    })
+    await hostCache.disposeAll()
+    assert.equal(spcRaw.write, origSpcWrite, 'dispose 后未还原 sessionProjectionCache.write')
+    assert.equal(stRaw.onUserMessage, origStOnUser, 'dispose 后未还原 sessionTitle.onUserMessage')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(incogId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnedId)
+  }
+})
+
+await check('Phase A 焚毁即时驱逐（8步完整链路 + 无死锁 + 启动孤儿缓存清扫）', async () => {
+  const evictRoot = await mkdtemp(join(tmpdir(), 'incognito-evict-8step-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = evictRoot
+  const CORDIS_ORIG = Symbol.for('cordis.original')
+  const CORDIS_EFF = Symbol.for('cordis.effect')
+  const wrapProxy = target => new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (prop === CORDIS_ORIG) return obj
+      return Reflect.get(obj, prop, receiver)
+    },
+  })
+
+  const burnId = 'sess-evict-instant-1'
+  const keepId = 'sess-evict-keep-1'
+  const archivedBurnId = 'sess-evict-via-archive'
+  const orphanId = 'sess-evict-orphan-burned'
+
+  const burnDir = join(evictRoot, 'sessions', PROJECT, burnId)
+  const archDir = join(evictRoot, 'sessions', PROJECT, archivedBurnId)
+  const burnCache = join(evictRoot, 'storages', 'session_projcache', 'sessions', `${burnId}.json`)
+  const archCache = join(evictRoot, 'storages', 'session_projcache', 'sessions', `${archivedBurnId}.json`)
+  const orphanCache = join(evictRoot, 'storages', 'session_projcache', 'sessions', `${orphanId}.json`)
+  const overviewFile = join(evictRoot, 'storages', 'dsh-context', 'overview-cache.v1.json')
+
+  await mkdir(burnDir, { recursive: true })
+  await mkdir(archDir, { recursive: true })
+  await mkdir(dirname(burnCache), { recursive: true })
+  await mkdir(dirname(overviewFile), { recursive: true })
+  await writeFile(join(burnDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`{"type":"session","id":"${burnId}"}\n`)))
+  await writeFile(join(archDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`{"type":"session","id":"${archivedBurnId}"}\n`)))
+  await writeFile(burnCache, '{"title":"secret"}')
+  await writeFile(archCache, '{"title":"archived-secret"}')
+  await writeFile(orphanCache, '{"title":"orphan-resurrected"}')
+  await writeFile(
+    overviewFile,
+    JSON.stringify({
+      format: 1,
+      savedAt: Date.now(),
+      sessions: [
+        { session: { id: burnId, title: 'secret' }, identity: 'a' },
+        { session: { id: keepId, title: 'keep' }, identity: 'b' },
+      ],
+    }),
+    'utf8',
+  )
+
+  const trace = []
+  const domainDeleted = []
+  const sqliteDeleted = []
+  const wsDetached = []
+  const wsUnpinned = []
+  const wsUnarchived = []
+
+  // Serialized WorkspaceRegistry queue to prove workspace/session-archived -> burn NEVER deadlocks!
+  let wsQueue = Promise.resolve()
+  const enqueueWs = fn => {
+    const nextOp = wsQueue.then(fn, fn)
+    wsQueue = nextOp.catch(() => {})
+    return nextOp
+  }
+
+  let evictHost
+  const wsRaw = {
+    headers: new Map([[burnId, {}], [archivedBurnId, {}]]),
+    sessionPaths: new Map([[burnId, burnDir], [archivedBurnId, archDir]]),
+    missingSessionPaths: new Map([[burnId, true]]),
+    invalidSessionPaths: new Map([[burnId, true]]),
+    list() {
+      return [{
+        async detachSession(id) {
+          return enqueueWs(() => {
+            trace.push(`ws-detach:${id}`)
+            wsDetached.push(id)
+          })
+        },
+      }]
+    },
+    async archiveSession(id) {
+      return enqueueWs(async () => {
+        trace.push(`ws-archive:${id}`)
+        await evictHost.emit('workspace/session-archived', { sessionId: id })
+      })
+    },
+    async unpinSession(id) {
+      return enqueueWs(() => {
+        trace.push(`ws-unpin:${id}`)
+        wsUnpinned.push(id)
+      })
+    },
+    async unarchiveSession(id) {
+      return enqueueWs(() => {
+        trace.push(`ws-unarchive:${id}`)
+        wsUnarchived.push(id)
+      })
+    },
+  }
+
+  const lifecycleDispose = async () => {
+    trace.push(`lifecycle-dispose:${burnId}`)
+    agentsRaw.store.delete(burnId)
+    sessionsRaw.store.delete(burnId)
+    persistRaw.tracker.writers.delete(burnId)
+  }
+  lifecycleDispose[CORDIS_EFF] = { label: `agentLoop.lifecycle(${burnId})` }
+
+  const scRaw = { ctx: { fiber: { _disposables: [lifecycleDispose] } } }
+  const agentsRaw = {
+    store: new Map([[burnId, { id: burnId }], [archivedBurnId, { id: archivedBurnId }]]),
+    async detachEntered(agent) {
+      trace.push(`agent-detach:${agent.id}`)
+      agentsRaw.store.delete(agent.id)
+    },
+  }
+  const sessionsRaw = {
+    store: new Map([
+      [burnId, { id: burnId, detach() { trace.push(`session-detach:${burnId}`); sessionsRaw.store.delete(burnId) } }],
+      [archivedBurnId, { id: archivedBurnId, detach() { trace.push(`session-detach:${archivedBurnId}`); sessionsRaw.store.delete(archivedBurnId) } }],
+    ]),
+  }
+  const persistRaw = {
+    async stat(id) {
+      if (id === burnId) return { location: { kind: 'jsonl', path: join(burnDir, 'session.v4.jsonl.zstd') } }
+      if (id === archivedBurnId) return { location: { kind: 'jsonl', path: join(archDir, 'session.v4.jsonl.zstd') } }
+      return undefined
+    },
+    tracker: {
+      writers: new Map([
+        [burnId, { async close() { trace.push(`writer-close:${burnId}`) } }],
+        [archivedBurnId, { async close() { trace.push(`writer-close:${archivedBurnId}`) } }],
+      ]),
+    },
+  }
+  const storageDomainRaw = {
+    get(name) {
+      if (name !== 'session_projcache') return undefined
+      return {
+        table(tableName) {
+          if (tableName !== 'sessions') return undefined
+          return {
+            async delete(id) {
+              trace.push(`domain-delete:${id}`)
+              domainDeleted.push(id)
+              await rm(join(evictRoot, 'storages', 'session_projcache', 'sessions', `${id}.json`), { force: true })
+            },
+          }
+        },
+      }
+    },
+  }
+  const sqRaw = {
+    _db: {},
+    _observations: { cache: new Map([[burnId, { warm: true }], [archivedBurnId, { warm: true }]]) },
+    async _serialized(_signal, fn) {
+      return fn()
+    },
+    _deleteSession(source, id) {
+      trace.push(`sqlite-delete:${source}:${id}`)
+      sqliteDeleted.push(`${source}:${id}`)
+    },
+  }
+
+  const evictServices = {
+    sessionController: wrapProxy(scRaw),
+    agents: wrapProxy(agentsRaw),
+    sessions: wrapProxy(sessionsRaw),
+    sessionPersistence: wrapProxy(persistRaw),
+    storageDomain: wrapProxy(storageDomainRaw),
+    workspaceRegistry: wrapProxy(wsRaw),
+    sessionQuery: wrapProxy(sqRaw),
+  }
+
+  // Pre-seed burn.log with an already-burned orphan id to verify startup sweep
+  await mkdir(join(evictRoot, 'dsh-incognito'), { recursive: true })
+  await writeFile(
+    join(evictRoot, 'dsh-incognito', 'burn.log'),
+    `${new Date().toISOString()} burn session=${orphanId} reason=exit ok=true partial=false removed=["session-dir"] residuals=[] problems=[]\n`,
+    'utf8',
+  )
+
+  try {
+    evictHost = makeContext(evictServices)
+    evictHost.ctx.parallel = async (event, payload) => {
+      trace.push(`parallel:${event}:${payload?.sessionId}`)
+    }
+    evictHost.ctx.commands.appendLifecycle = (session, type) => {
+      if (!sessionsRaw.store.has(session?.id)) {
+        throw new Error(`session "${session?.id}" is detached`)
+      }
+      return { type }
+    }
+    evictHost.ctx.inject = (deps, cb) => {
+      const injected = { ...evictHost.ctx }
+      for (const dep of deps) {
+        if (evictServices[dep] === undefined) return
+        injected[dep] = evictServices[dep]
+      }
+      cb(injected)
+    }
+
+    plugin.apply(evictHost.ctx)
+    await sleep(120)
+
+    // Startup sweep should have evicted the orphaned burned projcache via storageDomain
+    assert.equal(existsSync(orphanCache), false, '启动清扫未清理已焚毁会话残留的孤儿 session_projcache')
+    assert.equal(domainDeleted.includes(orphanId), true, '启动清扫未通过 storageDomain 删除孤儿缓存')
+
+    const cmdEvict = evictHost.commands.get('incognito')
+    const runEvict = (rawInput, id) =>
+      cmdEvict.handler({
+        commandId: 'test',
+        rawInput,
+        signal: new AbortController().signal,
+        agent: { session: { id, header: { cwd: evictRoot } }, ctx: evictHost.ctx },
+      })
+
+    // Burn via /incognito off confirm
+    await runEvict('on inject=off write=off burn=on', burnId)
+    const burnRes = await runEvict('off confirm', burnId)
+    assert.equal(burnRes.kind, 'success', burnRes.text)
+
+    // Verify command/done lifecycle guard prevents detached-session throw
+    const doneEvt = evictHost.ctx.commands.appendLifecycle({ id: burnId }, 'command/done', { kind: 'success' })
+    assert.equal(doneEvt.type, 'command/done', '焚毁后 command/done 应安全跳过而不抛出 detached 异常')
+
+    // Verify all 8 steps executed in order and cleaned every store
+    assert.equal(existsSync(burnDir), false, '会话目录未删除')
+    assert.equal(existsSync(burnCache), false, '投影缓存未删除')
+    assert.equal(sqRaw._observations.cache.has(burnId), false, 'sessionQuery._observations.cache 未驱逐')
+    assert.equal(sqliteDeleted.includes(`live:${burnId}`), true, 'SQLite live 表未驱逐')
+    assert.equal(sqliteDeleted.includes(`persisted:${burnId}`), true, 'SQLite persisted 表未驱逐')
+    assert.equal(wsDetached.includes(burnId), true, 'workspace.detachSession 未调用')
+    assert.equal(wsUnpinned.includes(burnId), true, 'workspaceRegistry.unpinSession 未调用')
+    assert.equal(wsUnarchived.includes(burnId), true, 'workspaceRegistry.unarchiveSession 未调用')
+    assert.equal(wsRaw.headers.has(burnId), false, 'wsRaw.headers 未清除')
+    assert.equal(wsRaw.sessionPaths.has(burnId), false, 'wsRaw.sessionPaths 未清除')
+    assert.equal(wsRaw.missingSessionPaths.has(burnId), false, 'wsRaw.missingSessionPaths 未清除')
+    assert.equal(wsRaw.invalidSessionPaths.has(burnId), false, 'wsRaw.invalidSessionPaths 未清除')
+
+    // Verify step ordering: stop -> lifecycle teardown -> storageDomain -> ws detach/unpin/unarchive -> sqlite delete
+    const idxStop = trace.indexOf(`parallel:workspace/session-stop:${burnId}`)
+    const idxTeardown = trace.indexOf(`lifecycle-dispose:${burnId}`)
+    const idxDomain = trace.lastIndexOf(`domain-delete:${burnId}`)
+    const idxWsDetach = trace.indexOf(`ws-detach:${burnId}`)
+    const idxSqlite = trace.indexOf(`sqlite-delete:live:${burnId}`)
+    assert.ok(idxStop >= 0 && idxTeardown > idxStop, `步骤顺序错误（stop -> teardown）：${JSON.stringify(trace)}`)
+    assert.ok(idxDomain > idxTeardown, `步骤顺序错误（teardown -> domain）：${JSON.stringify(trace)}`)
+    assert.ok(idxWsDetach > idxDomain, `步骤顺序错误（domain -> workspace）：${JSON.stringify(trace)}`)
+    assert.ok(idxSqlite > idxWsDetach, `步骤顺序错误（workspace -> sqlite）：${JSON.stringify(trace)}`)
+
+    // Verify overview-cache.v1.json evicted burnId while keeping keepId intact
+    const overviewAfter = JSON.parse(await readFile(overviewFile, 'utf8'))
+    assert.deepEqual(overviewAfter.sessions.map(s => s.session.id), [keepId], 'overview-cache.v1.json 驱逐异常')
+
+    // Verify workspace/session-archived -> burn runs outside WorkspaceRegistry enqueueOperation without deadlocking
+    await runEvict('on inject=off write=off burn=on', archivedBurnId)
+    await wsRaw.archiveSession(archivedBurnId)
+    await sleep(150)
+    assert.equal(existsSync(archDir), false, '归档触发焚毁未能完成（可能发生队列死锁）')
+    assert.equal(agentsRaw.store.has(archivedBurnId), false, '归档焚毁回退路径未 detach agent')
+    assert.equal(sessionsRaw.store.has(archivedBurnId), false, '归档焚毁回退路径未 detach session')
+    assert.equal(wsUnarchived.includes(archivedBurnId), true, '归档焚毁后未调用 unarchiveSession 移出归档列表')
+
+    await evictHost.disposeAll()
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(burnId)
+    globalThis.__DSH_INCOGNITO__.map.delete(archivedBurnId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(archivedBurnId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(orphanId)
+    process.env.DSH_HOME = savedHome
+  }
+})
+
 await host.disposeAll()
 
 // ---------------------------------------------------------------------------
@@ -1418,6 +2199,111 @@ if (hookPath && existsSync(hookPath)) {
     assert.equal(count('/context'), 0, '焚毁后迟到事件仍请求了 /context')
     assert.equal(count('/session/end'), 0, '焚毁后迟到事件仍上报了 /session/end')
     assert.equal(lateDecision.messages.length, 1, '焚毁后仍注入了记忆消息')
+  })
+
+  await check('Phase B 新会话惰性 /session/start：新建空白会话未开启 auto 时零上报，随后开启无痕再发消息全程零记录', async () => {
+    const newSess = sessionOf('session-lazy-new-incog')
+    globalThis.__DSH_INCOGNITO__.map.delete(newSess.id)
+    globalThis.__DSH_INCOGNITO__.burned.delete(newSess.id)
+    calls.length = 0
+
+    // 1) User clicks "New Session" (session/created) and non-chat lifecycle events occur
+    await memory.emit('session/created', newSess)
+    await memory.emit('session/event', newSess, {
+      seq: 1,
+      time: Date.now(),
+      type: 'command/run',
+      data: { name: 'incognito', args: ' on' },
+    })
+    await sleep(100)
+    assert.equal(count('/session/start'), 0, '新建空白会话或 command/run 时不应提前向 AgentMemory 上报 /session/start！')
+
+    // 2) User clicks top-right incognito button on the new session screen BEFORE sending first message
+    globalThis.__DSH_INCOGNITO__.map.set(newSess.id, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+
+    // 3) User sends "你好", assistant replies, step runs, session closes
+    await memory.emit('session/event', newSess, {
+      seq: 2,
+      time: Date.now(),
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '你好' }] },
+    })
+    await memory.emit('session/event', newSess, {
+      seq: 3,
+      time: Date.now(),
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '你好！' }] } },
+    })
+    const dec = await step(newSess)
+    await memory.emit('session/disposed', newSess)
+    await sleep(150)
+
+    assert.equal(count('/session/start'), 0, '新会话开无痕后仍上报了 /session/start')
+    assert.equal(count('/observe'), 0, '新会话开无痕后仍上报了 /observe')
+    assert.equal(count('/context'), 0, '新会话开无痕后仍请求了 /context')
+    assert.equal(count('/session/end'), 0, '新会话开无痕后仍上报了 /session/end')
+    assert.equal(dec.messages.length, 1, '新会话开无痕后仍注入了记忆消息')
+    globalThis.__DSH_INCOGNITO__.map.delete(newSess.id)
+  })
+
+  await check('Phase B 第 10 守卫 workspace/session-archived：结束正常会话（含跨重启会话且不重复上报），拦截无痕与已焚毁会话', async () => {
+    // 1) Normal started session in `states`: archive sends /session/end once, later session/disposed does NOT double-post
+    const normalArch = sessionOf('session-archive-normal-started')
+    globalThis.__DSH_INCOGNITO__.map.delete(normalArch.id)
+    globalThis.__DSH_INCOGNITO__.burned.delete(normalArch.id)
+    calls.length = 0
+    await memory.emit('session/created', normalArch)
+    await memory.emit('session/event', normalArch, {
+      seq: 1,
+      time: Date.now(),
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'normal archive test' }] },
+    })
+    await sleep(100)
+    assert.equal(count('/session/start'), 1)
+    await memory.emit('workspace/session-archived', { sessionId: normalArch.id })
+    await sleep(100)
+    assert.equal(count('/session/end'), 1, '正常已开始会话归档时未上报 /session/end')
+    await memory.emit('session/disposed', normalArch)
+    await sleep(100)
+    assert.equal(count('/session/end'), 1, '归档后再次 session/disposed 不应重复上报 /session/end')
+
+    // 2) Normal unstarted session in `states`: archive does NOT send /session/end
+    const normalUnstarted = sessionOf('session-archive-normal-unstarted')
+    calls.length = 0
+    await memory.emit('session/created', normalUnstarted)
+    await memory.emit('workspace/session-archived', { sessionId: normalUnstarted.id })
+    await sleep(100)
+    assert.equal(count('/session/end'), 0, '从未开始聊天的新会话归档不应上报 /session/end')
+
+    // 3) Prior-run normal session (not in `states`): archive posts /session/end directly
+    const priorRunId = 'session-archive-prior-run'
+    calls.length = 0
+    await memory.emit('workspace/session-archived', { sessionId: priorRunId })
+    await sleep(100)
+    assert.equal(count('/session/end'), 1, '跨重启旧会话（不在 states 中）归档时应上报 /session/end')
+
+    // 4) Incognito (writeMemory=false) session: archive blocked
+    const incogArchId = 'session-archive-incognito'
+    globalThis.__DSH_INCOGNITO__.map.set(incogArchId, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+    calls.length = 0
+    await memory.emit('workspace/session-archived', { sessionId: incogArchId })
+    await sleep(100)
+    assert.equal(count('/session/end'), 0, '无痕会话归档时不应上报 /session/end')
+    globalThis.__DSH_INCOGNITO__.map.delete(incogArchId)
+
+    // 5) Burned session: archive blocked
+    const burnedArchId = 'session-archive-burned'
+    globalThis.__DSH_INCOGNITO__.burned.add(burnedArchId)
+    calls.length = 0
+    await memory.emit('workspace/session-archived', { sessionId: burnedArchId })
+    await sleep(100)
+    assert.equal(count('/session/end'), 0, '已焚毁会话归档时不应上报 /session/end')
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnedArchId)
+
+    // 6) Handshake active set records session-archived
+    const active = globalThis.__DSH_INCOGNITO_HOOK__?.active
+    assert.ok(active instanceof Set && active.has('session-archived'), '运行时握手未记录 session-archived 守卫')
   })
 
   await memory.disposeAll()

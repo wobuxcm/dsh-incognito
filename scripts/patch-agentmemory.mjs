@@ -49,6 +49,113 @@ const TARGETS = [
 const LEGACY_INLINE_AUTO_LINE =
   '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }\n'
 
+const LEGACY_EAGER_SESSION_START = [
+  `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
+  '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
+  '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
+  '\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+  '\t\t\t\t\tsessionId: session.id,',
+  '\t\t\t\t\tcwd,',
+  '\t\t\t\t\tproject: current.project,',
+  '\t\t\t\t\tagentId: "dsh"',
+  '\t\t\t\t})).body.context);',
+  '\t\t\t});',
+  '\t\t\tcurrent.ready = current.tail;',
+  '',
+].join('\n')
+
+const LAZY_SESSION_START = [
+  `\t\t\t// ${MARK} Defer /session/start until the first non-incognito observation or step.`,
+  '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
+  '\t\t\tcurrent.started = false;',
+  '\t\t\tcurrent.ensureStarted = () => {',
+  '\t\t\t\tif (current.started || current.closing || incognitoOf(session.id)?.writeMemory === false) return;',
+  '\t\t\t\tcurrent.started = true;',
+  '\t\t\t\tenqueue(current, async () => {',
+  '\t\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+  '\t\t\t\t\t\tsessionId: session.id,',
+  '\t\t\t\t\t\tcwd,',
+  '\t\t\t\t\t\tproject: current.project,',
+  '\t\t\t\t\t\tagentId: "dsh"',
+  '\t\t\t\t\t})).body.context);',
+  '\t\t\t\t});',
+  '\t\t\t\tcurrent.ready = current.tail;',
+  '\t\t\t};',
+  '',
+].join('\n')
+
+const LEGACY_OBSERVES = [
+  [
+    '\tfunction observe(session, state, event, hookType, data) {',
+    `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write.`,
+    '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("observe");',
+    '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+    '',
+  ].join('\n'),
+  [
+    '\tfunction observe(session, state, event, hookType, data) {',
+    `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write.`,
+    '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+    '',
+  ].join('\n'),
+]
+
+const NEW_OBSERVE = [
+  '\tfunction observe(session, state, event, hookType, data) {',
+  `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start).`,
+  '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("observe");',
+  '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+  '\t\tstate.ensureStarted?.();',
+  '',
+].join('\n')
+
+const LEGACY_SESSION_ENDS = [
+  [
+    `\t\t// ${MARK} A memory-write-off session never reports its end.`,
+    '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
+    '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+    '',
+  ].join('\n'),
+  [
+    `\t\t// ${MARK} A memory-write-off session never reports its end.`,
+    '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+    '',
+  ].join('\n'),
+]
+
+const LEGACY_EAGER_SESSION_STARTS = [
+  LEGACY_EAGER_SESSION_START,
+  [
+    `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
+    '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
+    '\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+    '\t\t\t\t\tsessionId: session.id,',
+    '\t\t\t\t\tcwd,',
+    '\t\t\t\t\tproject: current.project,',
+    '\t\t\t\t\tagentId: "dsh"',
+    '\t\t\t\t})).body.context);',
+    '\t\t\t});',
+    '\t\t\tcurrent.ready = current.tail;',
+    '',
+  ].join('\n'),
+]
+
+const NEW_SESSION_END = [
+  `\t\t// ${MARK} A memory-write-off or never-started session never reports its end.`,
+  '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
+  '\t\tif (state.started && incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+  '',
+].join('\n')
+
+const LEGACY_PRE_STEP_AWAIT = '\t\tawait state.ready;\n'
+
+const NEW_PRE_STEP_AWAIT = [
+  `\t\t// ${MARK} Trigger lazy /session/start on first non-incognito agent step.`,
+  '\t\tif (incognitoOf(agent?.session?.id)?.writeMemory !== false) state.ensureStarted?.();',
+  '\t\tawait state.ready;',
+  '',
+].join('\n')
+
 const NEW_HELPER_BODY = [
   `\t// ${MARK} Shared per-session switch state (burned-aware), written by the dsh-incognito bundle.`,
   '\tconst incognitoOf = (id) => {',
@@ -70,6 +177,28 @@ const NEW_HELPER_BODY = [
 
 const LEGACY_HELPER_RE = /\t\/\/ \[dsh-incognito\] Shared per-session switch state,[^\n]*\n\tconst incognitoOf = \(id\) => \{\n[\s\S]*?\n\t\};\n|\t\/\/ \[dsh-incognito\] Shared per-session switch state,[^\n]*\n\tconst incognitoOf = [^\n]*;\n/u
 
+const SESSION_DISPOSED_BLOCK = [
+  '\tctx.on("session/disposed", (session) => {',
+  '\t\tdisposed.add(session);',
+  '\t\tconst state = states.get(session.id);',
+  '\t\tif (state) finish(session.id, state);',
+  '\t});',
+  '',
+].join('\n')
+
+const SESSION_ARCHIVED_BLOCK = [
+  `\t// ${MARK} End non-incognito sessions when archived in DSH workspace.`,
+  '\tctx.on("workspace/session-archived", (request) => {',
+  '\t\tconst id = request?.sessionId;',
+  '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-archived");',
+  '\t\tif (!id || incognitoOf(id)?.writeMemory === false) return;',
+  '\t\tconst state = states.get(id);',
+  '\t\tif (state) finish(id, state);',
+  '\t\telse post("/session/end", { sessionId: id });',
+  '\t}, { global: true });',
+  '',
+].join('\n')
+
 const PATCHES = [
   {
     id: 'helper',
@@ -90,26 +219,28 @@ const PATCHES = [
   },
   {
     id: 'observe',
-    marker: `\t\t// ${MARK} Memory-write-off sessions report nothing`,
+    marker: `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start).`,
     find: '\tfunction observe(session, state, event, hookType, data) {\n',
-    replace: [
-      '\tfunction observe(session, state, event, hookType, data) {',
-      `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write.`,
-      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("observe");',
-      '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
-      '',
-    ].join('\n'),
+    replace: NEW_OBSERVE,
+    legacyFinds: LEGACY_OBSERVES,
   },
   {
     id: 'session-start',
-    marker: `\t\t\t// ${MARK} A memory-write-off session never registers`,
-    find: '\t\t\tenqueue(current, async () => {\n',
-    replace: [
-      `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
-      '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
-      '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
+    marker: `\t\t\t// ${MARK} Defer /session/start until the first non-incognito observation or step.`,
+    find: [
+      '\t\t\tenqueue(current, async () => {',
+      '\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+      '\t\t\t\t\tsessionId: session.id,',
+      '\t\t\t\t\tcwd,',
+      '\t\t\t\t\tproject: current.project,',
+      '\t\t\t\t\tagentId: "dsh"',
+      '\t\t\t\t})).body.context);',
+      '\t\t\t});',
+      '\t\t\tcurrent.ready = current.tail;',
       '',
     ].join('\n'),
+    replace: LAZY_SESSION_START,
+    legacyFinds: LEGACY_EAGER_SESSION_STARTS,
   },
   {
     id: 'session-created',
@@ -127,14 +258,10 @@ const PATCHES = [
   },
   {
     id: 'session-end',
-    marker: `\t\t// ${MARK} A memory-write-off session never reports its end`,
+    marker: `\t\t// ${MARK} A memory-write-off or never-started session never reports its end.`,
     find: '\t\tenqueue(state, () => post("/session/end", { sessionId: id }));\n',
-    replace: [
-      `\t\t// ${MARK} A memory-write-off session never reports its end.`,
-      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
-      '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
-      '',
-    ].join('\n'),
+    replace: NEW_SESSION_END,
+    legacyFinds: LEGACY_SESSION_ENDS,
   },
   {
     id: 'pre-step',
@@ -150,6 +277,13 @@ const PATCHES = [
     ].join('\n'),
   },
   {
+    id: 'pre-step-start',
+    marker: `\t\t// ${MARK} Trigger lazy /session/start on first non-incognito agent step.`,
+    find: LEGACY_PRE_STEP_AWAIT,
+    scope: '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {\n',
+    replace: NEW_PRE_STEP_AWAIT,
+  },
+  {
     id: 'spool-drain',
     marker: `\t\t// ${MARK} Never drain spooled records belonging to write-off or burned sessions`,
     find: '\t\tdraining = drainSpool(url, (item) => deliver({\n',
@@ -159,6 +293,12 @@ const PATCHES = [
       '\t\tdraining = drainSpool(url, (item) => (incognitoOf(item?.body?.sessionId ?? item?.sessionId)?.writeMemory === false || globalThis.__DSH_INCOGNITO__?.burned?.has(item?.body?.sessionId ?? item?.sessionId)) ? "rejected" : deliver({',
       '',
     ].join('\n'),
+  },
+  {
+    id: 'session-archived',
+    marker: `\t// ${MARK} End non-incognito sessions when archived in DSH workspace.`,
+    find: SESSION_DISPOSED_BLOCK,
+    replace: `${SESSION_DISPOSED_BLOCK}${SESSION_ARCHIVED_BLOCK}`,
   },
 ]
 
@@ -198,11 +338,20 @@ async function firstExisting() {
   return undefined
 }
 
-/** Locate one anchor, optionally scoped to the first occurrence of an owner line. */
-function locate(text, patch) {
+/** Locate one anchor (or legacy upgrade anchor), optionally scoped to an owner line. */
+function locateMatch(text, patch) {
   const scoped = patch.scope ? text.indexOf(patch.scope) : 0
-  if (scoped < 0) return -1
-  return text.indexOf(patch.find, scoped + (patch.scope ? patch.scope.length : 0))
+  if (scoped < 0) return { at: -1, needle: patch.find, legacy: false }
+  const start = scoped + (patch.scope ? patch.scope.length : 0)
+  for (const legacyNeedle of patch.legacyFinds ?? (patch.legacyFind ? [patch.legacyFind] : [])) {
+    const legacyAt = text.indexOf(legacyNeedle, start)
+    if (legacyAt >= 0) return { at: legacyAt, needle: legacyNeedle, legacy: true }
+  }
+  return { at: text.indexOf(patch.find, start), needle: patch.find, legacy: false }
+}
+
+function locate(text, patch) {
+  return locateMatch(text, patch).at
 }
 
 function countOccurrences(text, needle) {
@@ -251,13 +400,16 @@ async function main() {
     for (const patch of PATCHES) {
       const ok = guarded(patch)
       if (ok) done += 1
+      const match = locateMatch(text, patch)
       const detail = ok
         ? '守卫已就位'
         : patch.id === 'helper' && hasLegacyHelper
           ? '需升级（升级 incognitoOf 支持 burned 会话拦截）'
           : patch.id === 'session-start' && hasLegacyAuto
             ? '需升级（移除 sessionState 内旧版 autoEnable）'
-            : (locate(text, patch) >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
+            : match.legacy
+              ? '需升级（升级为惰性 /session/start 守卫）'
+              : (match.at >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
       console.log(`  ${ok ? '✔' : '✘'} ${patch.id.padEnd(16)} ${detail}`)
     }
     console.log(done === PATCHES.length ? '结论：守卫齐全。' : `结论：${done}/${PATCHES.length} 处守卫在位。`)
@@ -282,12 +434,12 @@ async function main() {
   const missing = []
   for (const patch of PATCHES) {
     if (next.includes(patch.marker)) continue
-    const at = locate(next, patch)
-    if (at < 0) {
+    const match = locateMatch(next, patch)
+    if (match.at < 0) {
       missing.push(`${patch.id}:anchor-missing`)
       continue
     }
-    const found = next.slice(at, at + patch.find.length)
+    const found = next.slice(match.at, match.at + match.needle.length)
     const searchRegion = patch.scope
       ? next.slice(next.indexOf(patch.scope) + patch.scope.length, next.indexOf('\n\t});', next.indexOf(patch.scope)) + 1 || undefined)
       : next
@@ -295,7 +447,7 @@ async function main() {
       missing.push(`${patch.id}:anchor-ambiguous`)
       continue
     }
-    next = next.slice(0, at) + patch.replace + next.slice(at + patch.find.length)
+    next = next.slice(0, match.at) + patch.replace + next.slice(match.at + match.needle.length)
     applied += 1
   }
 
