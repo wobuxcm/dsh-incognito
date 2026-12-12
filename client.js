@@ -690,7 +690,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    const inject = ['slots', 'remote']
+    const inject = ['slots', 'remote', 'remote.commands']
 
     function apply(ctx) {
       ctx.effect(() => {
