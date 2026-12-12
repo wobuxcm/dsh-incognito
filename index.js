@@ -13,7 +13,7 @@
  * @module dsh-incognito
  */
 
-import { appendFile, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 
@@ -36,11 +36,35 @@ const WRITE_TOOLS = new Set([
   'memory_reflect',
 ])
 
-/** Strip DSH's `mcp__<serverName>__` prefix so both bare and MCP-qualified tool names match. */
+/** Strip DSH's `mcp__<serverName>__` prefix (even when serverName contains `_`). */
 function rawToolName(name) {
   if (typeof name !== 'string' || !name) return ''
-  const match = /^mcp__[^_]+__(.+)$/u.exec(name)
-  return match ? match[1] : name
+  if (name.startsWith('mcp__')) {
+    const sepIndex = name.lastIndexOf('__')
+    if (sepIndex > 4) return name.slice(sepIndex + 2)
+  }
+  return name
+}
+
+function isMemoryToolDenied(entry, rawName) {
+  const tool = rawToolName(rawName)
+  if (!tool) return undefined
+  if (entry.injectMemory !== true && RECALL_TOOLS.has(tool)) {
+    return '无痕模式已关闭记忆带入：本会话不检索长期记忆。'
+  }
+  if (entry.writeMemory !== true && WRITE_TOOLS.has(tool)) {
+    return '无痕模式已关闭记忆写入：本会话不写入共享记忆。'
+  }
+  // Fail closed for any unknown `memory_*` tool when writeMemory (or both) is off.
+  if (tool.startsWith('memory_') && !RECALL_TOOLS.has(tool)) {
+    if (entry.writeMemory !== true) {
+      return `无痕模式已关闭记忆写入：已默认拦截未知记忆工具 ${tool}。`
+    }
+    if (entry.injectMemory !== true) {
+      return `无痕模式已关闭记忆带入：已默认拦截未知记忆工具 ${tool}。`
+    }
+  }
+  return undefined
 }
 
 /** Recommended first-run default: no memory in, no memory out, burn on exit. */
@@ -80,6 +104,7 @@ function dshHome() {
 const configPath = () => join(dshHome(), 'incognito.config.json')
 const stateDir = () => join(dshHome(), 'dsh-incognito')
 const auditPath = () => join(stateDir(), 'burn.log')
+const sessionsStatePath = () => join(stateDir(), 'sessions.json')
 const sessionsRoot = () => resolve(join(dshHome(), 'sessions'))
 const projCachePath = id => join(dshHome(), 'storages', 'session_projcache', 'sessions', `${id}.json`)
 
@@ -147,19 +172,75 @@ async function readDefaultMode() {
   }
 }
 
-async function writeDefaultMode(patch) {
-  const next = coerceMode({ ...(await readDefaultMode()), ...patch })
-  const target = configPath()
-  let persisted = false
+const pendingBurns = new Map()
+let stateWriteChain = Promise.resolve()
+
+async function atomicWriteJson(target, payload) {
+  let temporary
   try {
     await mkdir(dirname(target), { recursive: true })
-    const temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
-    await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+    temporary = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+    await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
     await rename(temporary, target)
-    persisted = true
+    return true
   } catch {
-    // A read-only home must not break the session; caller reports whether it persisted.
+    if (temporary) await unlink(temporary).catch(() => {})
+    return false
   }
+}
+
+function serializeRegistryState() {
+  const sessions = {}
+  for (const [id, entry] of registry().map.entries()) {
+    if (entry && typeof entry === 'object') sessions[id] = entry
+  }
+  const pending = {}
+  for (const [id, record] of pendingBurns.entries()) {
+    if (record && typeof record === 'object') pending[id] = record
+  }
+  return { version: 1, sessions, pendingBurns: pending }
+}
+
+function persistRuntimeState() {
+  const target = sessionsStatePath()
+  stateWriteChain = stateWriteChain
+    .then(() => atomicWriteJson(target, serializeRegistryState()))
+    .catch(() => false)
+  return stateWriteChain
+}
+
+async function hydrateRuntimeState(ctx) {
+  let parsed
+  try {
+    parsed = JSON.parse(await readFile(sessionsStatePath(), 'utf8'))
+  } catch {
+    return
+  }
+  if (!parsed || typeof parsed !== 'object') return
+  const map = registry().map
+  if (parsed.sessions && typeof parsed.sessions === 'object') {
+    for (const [id, raw] of Object.entries(parsed.sessions)) {
+      if (!raw || typeof raw !== 'object' || map.has(id)) continue
+      map.set(id, {
+        ...coerceMode(raw),
+        since: typeof raw.since === 'number' ? raw.since : Date.now(),
+        cwd: typeof raw.cwd === 'string' ? raw.cwd : undefined,
+        logPath: typeof raw.logPath === 'string' ? raw.logPath : undefined,
+      })
+    }
+  }
+  if (parsed.pendingBurns && typeof parsed.pendingBurns === 'object') {
+    for (const [id, record] of Object.entries(parsed.pendingBurns)) {
+      if (!record || typeof record !== 'object') continue
+      pendingBurns.set(id, record)
+      retryPendingBurn(ctx, id, record).catch(() => {})
+    }
+  }
+}
+
+async function writeDefaultMode(patch) {
+  const next = coerceMode({ ...(await readDefaultMode()), ...patch })
+  const persisted = await atomicWriteJson(configPath(), next)
   return { mode: next, persisted }
 }
 
@@ -263,18 +344,43 @@ async function logPathOf(ctx, id) {  const persistence = service(ctx, 'sessionPe
   }
 }
 
-/** Marker line the patcher inserts into the AgentMemory integration. */
-const HOOK_MARKER = '// [dsh-incognito] Shared per-session switch state'
+/** All 5 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
+const HOOK_MARKERS = [
+  '// [dsh-incognito] Shared per-session switch state',
+  '// [dsh-incognito] Memory-write-off sessions report nothing',
+  '// [dsh-incognito] A memory-write-off session never registers',
+  '// [dsh-incognito] A memory-write-off session never reports its end',
+  '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context',
+]
+
+const HOOK_HANDSHAKE_KEY = '__DSH_INCOGNITO_HOOK__'
+
+function runtimeHookHandshake() {
+  try {
+    const hs = globalThis[HOOK_HANDSHAKE_KEY]
+    if (hs && typeof hs === 'object' && Array.isArray(hs.guards)) {
+      return { live: true, guards: hs.guards }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { live: false, guards: [] }
+}
 
 const HOOK_CANDIDATES = [
-  () => join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  () => {
+    const appData = process.env.APPDATA?.trim()
+    return appData
+      ? join(appData, 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+      : ''
+  },
   () => join(homedir(), '.npm-global', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
   () => join(homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
 ]
 
 /**
- * Whether the AgentMemory integration carries the writeMemory guard.
- * @returns {'patched'|'unpatched'|'absent'}
+ * Whether the AgentMemory integration carries all 5 guard markers on disk.
+ * @returns {'patched'|'partial'|'unpatched'|'absent'}
  */
 async function hookGuardState() {
   for (const candidate of HOOK_CANDIDATES) {
@@ -287,7 +393,10 @@ async function hookGuardState() {
     if (!path) continue
     try {
       const text = await readFile(path, 'utf8')
-      return text.includes(HOOK_MARKER) ? 'patched' : 'unpatched'
+      const hits = HOOK_MARKERS.filter(marker => text.includes(marker)).length
+      if (hits === HOOK_MARKERS.length) return 'patched'
+      if (hits > 0) return 'partial'
+      return 'unpatched'
     } catch {
       /* try the next location */
     }
@@ -307,38 +416,69 @@ function sessionIdOf(invocation) {
 // Burn
 // ---------------------------------------------------------------------------
 
-const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/u
+const SAFE_SESSION_ID = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$/u
+const WIN_RESERVED_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\..*)?$/iu
 
 function normalizeForPrefix(path) {
   return process.platform === 'win32' ? path.toLowerCase() : path
 }
 
+async function pathStillExists(target) {
+  try {
+    await lstat(target)
+    return true
+  } catch (error) {
+    return error?.code !== 'ENOENT'
+  }
+}
+
 /**
  * Refuse anything that is not exactly `<DSH_HOME>/sessions/<project>/<session id>`.
- * Resolves realpaths on existing parents to block symlink / junction escapes.
+ * Resolves realpaths on existing parents and rejects symlinks / junctions / trailing dots.
  */
 async function sessionDirProblem(dir, id) {
-  if (typeof id !== 'string' || !SAFE_SESSION_ID.test(id) || id === '.' || id === '..') {
-    return '会话 id 包含非法路径字符'
+  if (typeof id !== 'string' || !SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) {
+    return '会话 id 包含非法路径字符或保留名'
   }
   const absolute = resolve(dir)
   if (basename(absolute) !== id) return '目录名与会话 id 不一致'
+
   const root = sessionsRoot()
+  let realRoot = root
+  try {
+    realRoot = await realpath(root)
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return `无法校验 sessions 根目录（${error?.code ?? 'ERR'}）`
+  }
+
   const normAbs = normalizeForPrefix(absolute)
   const normRoot = normalizeForPrefix(root)
-  if (!normAbs.startsWith(normRoot + sep)) return '目录不在 DSH_HOME/sessions 之下'
-  const segments = absolute.slice(root.length + 1).split(sep).filter(Boolean)
+  const normRealRoot = normalizeForPrefix(realRoot)
+  let matchedRoot = null
+  if (normAbs.startsWith(normRoot + sep)) matchedRoot = root
+  else if (normAbs.startsWith(normRealRoot + sep)) matchedRoot = realRoot
+  if (!matchedRoot) return '目录不在 DSH_HOME/sessions 之下'
+
+  const segments = absolute.slice(matchedRoot.length + 1).split(sep).filter(Boolean)
   if (segments.length !== 2) return '目录不是 sessions/<项目>/<会话> 的形态'
+
   try {
-    const [realRoot, realProject] = await Promise.all([realpath(root), realpath(dirname(absolute))])
-    const normRealRoot = normalizeForPrefix(realRoot)
+    const realProject = await realpath(dirname(absolute))
     const normRealProject = normalizeForPrefix(realProject)
     if (!normRealProject.startsWith(normRealRoot + sep)) {
       return '项目目录通过符号链接指向 sessions 根之外'
     }
-  } catch {
-    /* directory or root may already be absent; lexical checks above still hold */
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return `无法校验项目目录真实路径（${error?.code ?? 'ERR'}）`
   }
+
+  try {
+    const st = await lstat(absolute)
+    if (st.isSymbolicLink()) return '会话目录本身是符号链接，拒绝删除'
+  } catch (error) {
+    if (error?.code !== 'ENOENT') return `无法读取会话目录属性（${error?.code ?? 'ERR'}）`
+  }
+
   return undefined
 }
 
@@ -375,6 +515,42 @@ async function burn(ctx, id, reason) {
   return task
 }
 
+async function retryPendingBurn(ctx, id, record) {
+  if (!record?.directory) {
+    pendingBurns.delete(id)
+    await persistRuntimeState()
+    return
+  }
+  const problem = await sessionDirProblem(record.directory, id)
+  if (problem) {
+    pendingBurns.delete(id)
+    await persistRuntimeState()
+    await audit(`burn-retry session=${id} ok=false problem=${problem}`)
+    return
+  }
+  const problems = []
+  try {
+    await rm(record.directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 })
+    if (await pathStillExists(record.directory)) problems.push('session-dir-still-exists')
+  } catch (error) {
+    problems.push(`session-dir:${String(error?.code ?? error?.message ?? error)}`)
+  }
+  const cache = record.cache || projCachePath(id)
+  try {
+    await rm(cache, { force: true, maxRetries: 6, retryDelay: 200 })
+    if (await pathStillExists(cache)) problems.push('projcache-still-exists')
+  } catch (error) {
+    problems.push(`projcache:${String(error?.code ?? error?.message ?? error)}`)
+  }
+  const ok = problems.length === 0
+  if (ok) {
+    pendingBurns.delete(id)
+    if (entryFor(id)?.burnAfterRead === true) registry().map.delete(id)
+    await persistRuntimeState()
+  }
+  await audit(`burn-retry session=${id} reason=${record.reason ?? 'startup'} ok=${ok} problems=${JSON.stringify(problems)}`)
+}
+
 async function burnOnce(ctx, id, reason) {
   const entry = entryFor(id)
   if (!entry) {
@@ -386,7 +562,7 @@ async function burnOnce(ctx, id, reason) {
 
   const logPath = (await logPathOf(ctx, id)) ?? entry.logPath
   if (typeof logPath !== 'string' || !logPath) {
-    await audit(`burn session=${id} reason=${reason} ok=false problems=["log path unresolved"]`)
+    await audit(`burn session=${id} reason=${reason} ok=false problems=["log-path-unresolved"]`)
     return { ok: false, message: '无法解析该会话的日志路径，未删除任何文件。' }
   }
 
@@ -394,31 +570,56 @@ async function burnOnce(ctx, id, reason) {
   const directory = dirname(logPath)
   const problem = await sessionDirProblem(directory, id)
   if (problem) {
-    await audit(`burn session=${id} reason=${reason} ok=false refused=${JSON.stringify(directory)} problem=${problem}`)
-    return { ok: false, message: `已拒绝删除：${directory} → ${problem}。未删除任何文件。` }
+    await audit(`burn session=${id} reason=${reason} ok=false refused=true problem=${problem}`)
+    return { ok: false, message: `已拒绝删除：${problem}。未删除任何文件。` }
   }
 
+  const cache = projCachePath(id)
+  pendingBurns.set(id, { id, directory, cache, reason, since: Date.now() })
+  await persistRuntimeState()
+
   await archiveQuietly(ctx, id)
+
+  // Re-verify the exact entry reference after async waits (guards against concurrent re-enable / burn=off).
+  if (entryFor(id) !== entry || entry.burnAfterRead !== true) {
+    pendingBurns.delete(id)
+    await persistRuntimeState()
+    await audit(`burn session=${id} reason=${reason} ok=false cancelled=state-changed`)
+    return { ok: false, message: '会话状态已变更，已取消焚毁。' }
+  }
 
   const removed = []
   const problems = []
   try {
-    await rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 120 })
-    removed.push(directory)
+    await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 180 })
+    if (await pathStillExists(directory)) {
+      problems.push('会话目录仍被占用，待下次启动重试')
+    } else {
+      removed.push('session-dir')
+    }
   } catch (error) {
-    problems.push(`${directory} → ${String(error?.message ?? error)}`)
+    problems.push(`会话目录删除失败：${String(error?.code ?? error?.message ?? error)}`)
   }
 
-  const cache = projCachePath(id)
   try {
-    await rm(cache, { force: true, maxRetries: 4, retryDelay: 120 })
-    removed.push(cache)
+    await rm(cache, { force: true, maxRetries: 6, retryDelay: 180 })
+    if (await pathStillExists(cache)) {
+      problems.push('投影缓存仍被占用，待下次启动重试')
+    } else {
+      removed.push('projcache')
+    }
   } catch (error) {
-    problems.push(`${cache} → ${String(error?.message ?? error)}`)
+    problems.push(`投影缓存删除失败：${String(error?.code ?? error?.message ?? error)}`)
   }
 
   const ok = problems.length === 0
-  if (ok) registry().map.delete(id)
+  if (ok) {
+    pendingBurns.delete(id)
+    if (registry().map.get(id) === entry) {
+      registry().map.delete(id)
+    }
+    await persistRuntimeState()
+  }
   await audit(
     `burn session=${id} reason=${reason} ok=${ok} removed=${JSON.stringify(removed)} problems=${JSON.stringify(problems)}`,
   )
@@ -427,7 +628,7 @@ async function burnOnce(ctx, id, reason) {
     removed,
     problems,
     message: ok
-      ? `已焚毁本会话的本地记录：${removed.join('、')}`
+      ? `已焚毁本会话的本地记录（${removed.length} 项）。`
       : `焚毁未完成：${problems.join('；')}`,
   }
 }
@@ -520,21 +721,37 @@ async function enable(ctx, invocation, mode, note) {
     cwd: session?.header?.cwd,
     logPath,
   })
+  await persistRuntimeState()
   installHint(ctx, invocation.agent, mode)
-  await audit(`on session=${id} ${JSON.stringify(mode)} log=${logPath ?? 'unresolved'}`)
+  await audit(`on session=${id} ${JSON.stringify(mode)} logResolved=${Boolean(logPath)}`)
   const lines = [`无痕模式已开启（本会话）：${describeMode(mode)}`]
   if (note) lines.push(note)
   if (!logPath && mode.burnAfterRead) {
     lines.push('注意：当前还解析不到本会话的日志路径，焚毁时会重新解析。')
   }
+  if (!mode.writeMemory) {
+    const hs = runtimeHookHandshake()
+    const disk = await hookGuardState()
+    if (!hs.live && disk === 'patched') {
+      lines.push('警告：磁盘上的 agentmemory 补丁已就位，但当前运行进程尚未加载，请重启 DSH 使上报拦截生效。')
+    } else if (!hs.live && (disk === 'unpatched' || disk === 'partial')) {
+      lines.push('警告：agentmemory-hooks 补丁未完整就位，上报拦截尚未生效，请运行 scripts/patch-agentmemory.mjs 并重启 DSH。')
+    }
+  }
   return { kind: 'success', text: lines.join('\n') }
 }
 
-async function disable(ctx, invocation) {
+async function disable(ctx, invocation, tokens = []) {
   const id = sessionIdOf(invocation)
   if (!id) return { kind: 'error', text: '当前没有活动会话。' }
   const entry = entryFor(id)
   if (!entry) return { kind: 'success', text: '当前会话不在无痕模式，未做改动。' }
+  if (tokens.length > 0) {
+    const { mode, errors } = parseModeTokens(tokens, entry)
+    if (errors.length) return { kind: 'error', text: errors.join('\n') }
+    entry.burnAfterRead = mode.burnAfterRead
+    await persistRuntimeState()
+  }
   dropHint(invocation.agent)
   if (entry.burnAfterRead === true) {
     const result = await burn(ctx, id, 'exit')
@@ -545,6 +762,8 @@ async function disable(ctx, invocation) {
     }
   }
   registry().map.delete(id)
+  pendingBurns.delete(id)
+  await persistRuntimeState()
   await audit(`off session=${id} burn=off`)
   return { kind: 'success', text: '已退出无痕，本地记录保持原样。' }
 }
@@ -564,13 +783,20 @@ async function status(ctx, invocation) {
     lines.push(`日志路径：${live((await logPathOf(ctx, id)) ?? entry.logPath)}`)
   }
   lines.push(`本机默认：${describeMode(defaults)}`)
+  const hs = runtimeHookHandshake()
   const guard = await hookGuardState()
   lines.push(
-    guard === 'patched'
-      ? '上报拦截：已就位（agentmemory 集成带守卫）'
-      : guard === 'unpatched'
-        ? '上报拦截：未就位 —— agentmemory-hooks 仍会上报，跑 scripts/patch-agentmemory.mjs'
-        : '上报拦截：未找到 agentmemory 集成本体',
+    hs.live && guard === 'patched'
+      ? '上报拦截：已就位（运行中钩子已握手，5/5 守卫齐全）'
+      : hs.live
+        ? '上报拦截：已就位（运行中钩子已握手）'
+        : guard === 'patched'
+          ? '上报拦截：磁盘已打补丁，但当前运行进程未握手（请重启 DSH 或确认同一进程加载）'
+          : guard === 'partial'
+            ? '上报拦截：部分缺失 —— 请重新运行 scripts/patch-agentmemory.mjs 并重启 DSH'
+            : guard === 'unpatched'
+              ? '上报拦截：未就位 —— agentmemory-hooks 仍会上报，跑 scripts/patch-agentmemory.mjs'
+              : '上报拦截：未找到 agentmemory 集成本体',
   )
   lines.push(`配置文件：${configPath()}`)
   lines.push(`焚毁审计：${auditPath()}`)
@@ -611,6 +837,7 @@ async function burnCommand(ctx, invocation, tokens) {
       cwd: entry.cwd ?? sessionOf(invocation)?.header?.cwd,
       logPath: entry.logPath ?? (await logPathOf(ctx, id)),
     })
+    await persistRuntimeState()
     return {
       kind: 'success',
       text: '已标记：本会话结束时焚毁本地记录。（当前会话仍在使用中，立即删除会破坏它。）\n要现在删除请用 /incognito burn now。',
@@ -626,6 +853,7 @@ async function burnCommand(ctx, invocation, tokens) {
       cwd: sessionOf(invocation)?.header?.cwd,
       logPath: await logPathOf(ctx, id),
     })
+    await persistRuntimeState()
   }
   const result = await burn(ctx, id, 'manual-now')
   return { kind: result.ok ? 'success' : 'error', text: result.message }
@@ -677,8 +905,11 @@ async function interactive(ctx, invocation) {
     })
   } catch (error) {
     const code = error?.code
-    if (code === 'NO_PROVIDER' || code === 'ASK_ABORTED') {
-      return enable(ctx, invocation, base, `未取得选择（${code}），已按默认组合开启。`)
+    if (code === 'ASK_ABORTED' || invocation.signal?.aborted) {
+      return { kind: 'success', text: '已取消，未开启无痕模式。' }
+    }
+    if (code === 'NO_PROVIDER') {
+      return enable(ctx, invocation, base, `未取得交互界面（${code}），已按默认组合开启。`)
     }
     throw error
   }
@@ -714,7 +945,7 @@ async function handle(ctx, invocation) {
     case 'close':
     case '关':
     case '关闭':
-      return disable(ctx, invocation)
+      return disable(ctx, invocation, rest)
     case 'status':
     case 'state':
     case '状态':
@@ -743,6 +974,7 @@ async function handle(ctx, invocation) {
 
 export function apply(ctx) {
   registry()
+  hydrateRuntimeState(ctx).catch(() => {})
 
   ctx.effect(
     () =>
@@ -760,13 +992,8 @@ export function apply(ctx) {
     const id = exec?.agent?.session?.id
     const entry = entryFor(id)
     if (!entry) return next()
-    const tool = rawToolName(exec.name)
-    if (entry.injectMemory !== true && RECALL_TOOLS.has(tool)) {
-      return { kind: 'deny', reason: '无痕模式已关闭记忆带入：本会话不检索长期记忆。' }
-    }
-    if (entry.writeMemory !== true && WRITE_TOOLS.has(tool)) {
-      return { kind: 'deny', reason: '无痕模式已关闭记忆写入：本会话不写入共享记忆。' }
-    }
+    const reason = isMemoryToolDenied(entry, exec.name)
+    if (reason) return { kind: 'deny', reason }
     return next()
   }, { global: true })
 
@@ -785,15 +1012,21 @@ export function apply(ctx) {
   // Burn on session teardown and on workspace archive (the GUI delete path).
   ctx.on('session/disposed', session => {
     const id = session?.id
+    if (burning.has(id)) return
     if (entryFor(id)?.burnAfterRead === true) {
-      burn(ctx, id, 'disposed').catch(error => audit(`burn session=${id} reason=disposed ok=false error=${String(error?.message ?? error)}`))
+      return burn(ctx, id, 'disposed').catch(error =>
+        audit(`burn session=${id} reason=disposed ok=false error=${String(error?.message ?? error)}`),
+      )
     }
   }, { global: true })
 
   ctx.on('workspace/session-archived', request => {
     const id = request?.sessionId
+    if (burning.has(id)) return
     if (entryFor(id)?.burnAfterRead === true) {
-      burn(ctx, id, 'archived').catch(error => audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`))
+      return burn(ctx, id, 'archived').catch(error =>
+        audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`),
+      )
     }
   }, { global: true })
 }

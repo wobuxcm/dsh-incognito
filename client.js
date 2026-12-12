@@ -132,6 +132,8 @@ window.__ModuleLoader__.load({
   position: fixed;
   z-index: 9999;
   width: 300px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   box-sizing: border-box;
   padding: 14px;
   border-radius: 12px;
@@ -359,6 +361,7 @@ window.__ModuleLoader__.load({
       const [active, setActive] = React.useState(initial.active)
       const [mode, setMode] = React.useState(initial.mode)
       const [busy, setBusy] = React.useState(false)
+      const [confirmBurn, setConfirmBurn] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
       const wrapRef = React.useRef(null)
       const popRef = React.useRef(null)
@@ -410,6 +413,7 @@ window.__ModuleLoader__.load({
         setMode({ ...next.mode })
         setOpen(false)
         setBusy(false)
+        setConfirmBurn(false)
         setNotice(null)
 
         if (!targetSessionId || typeof executeRef.current !== 'function') return
@@ -449,23 +453,38 @@ window.__ModuleLoader__.load({
         }
       }, [open, sessionId, applyHostStatus])
 
-      // Position fixed popover relative to header button; recalculate on resize / scroll
+      // Position fixed popover relative to header button; recalculate on resize / scroll / reflow
       React.useLayoutEffect(() => {
         if (!open) {
           setPopPos(null)
+          setConfirmBurn(false)
           return
         }
-        const update = () => setPopPos(computePopoverPos(wrapRef.current))
+        const update = () => {
+          const next = computePopoverPos(wrapRef.current)
+          setPopPos(prev =>
+            prev && next && prev.top === next.top && prev.left === next.left && prev.width === next.width
+              ? prev
+              : next,
+          )
+        }
         update()
         window.addEventListener('resize', update)
         window.addEventListener('scroll', update, true)
+        let ro = null
+        if (typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(update)
+          if (wrapRef.current) ro.observe(wrapRef.current)
+          if (typeof document !== 'undefined' && document.body) ro.observe(document.body)
+        }
         return () => {
           window.removeEventListener('resize', update)
           window.removeEventListener('scroll', update, true)
+          if (ro) ro.disconnect()
         }
       }, [open])
 
-      // Close popover on outside click or Escape
+      // Close popover on outside click (capture phase), Escape, or window blur (iframe click)
       React.useEffect(() => {
         if (!open) return
         const onPointerDown = event => {
@@ -479,20 +498,22 @@ window.__ModuleLoader__.load({
         const onKeyDown = event => {
           if (event.key === 'Escape') setOpen(false)
         }
-        document.addEventListener('mousedown', onPointerDown)
+        const onBlur = () => setOpen(false)
+        document.addEventListener('mousedown', onPointerDown, true)
         document.addEventListener('keydown', onKeyDown)
+        window.addEventListener('blur', onBlur)
         return () => {
-          document.removeEventListener('mousedown', onPointerDown)
+          document.removeEventListener('mousedown', onPointerDown, true)
           document.removeEventListener('keydown', onKeyDown)
+          window.removeEventListener('blur', onBlur)
         }
       }, [open])
 
       const toggleSwitch = key => {
-        setMode(prev => {
-          const updated = { ...prev, [key]: !prev[key] }
-          setSessionState(sessionId, { active, mode: updated, dirty: true })
-          return updated
-        })
+        const updated = { ...mode, [key]: !mode[key] }
+        setMode(updated)
+        setConfirmBurn(false)
+        setSessionState(sessionId, { active, mode: updated, dirty: true })
       }
 
       const runCmd = async (line, onSuccess) => {
@@ -538,8 +559,15 @@ window.__ModuleLoader__.load({
       }
 
       const onDisable = () => {
+        if (mode.burnAfterRead && !confirmBurn) {
+          setConfirmBurn(true)
+          setNotice({ err: true, text: '阅后即焚已开启：再次点击将退出无痕并永久删除本会话本地记录。' })
+          return
+        }
         const snapshot = { ...mode }
-        runCmd('/incognito off', (value, { targetSessionId, stillCurrent }) => {
+        setConfirmBurn(false)
+        const burnArg = snapshot.burnAfterRead ? 'burn=on' : 'burn=off'
+        runCmd(`/incognito off ${burnArg}`, (value, { targetSessionId, stillCurrent }) => {
           setSessionState(targetSessionId, { active: false, mode: snapshot, dirty: false })
           if (stillCurrent) {
             setActive(false)
@@ -640,7 +668,7 @@ window.__ModuleLoader__.load({
                   ? h(
                       'button',
                       { type: 'button', className: 'dsh-incog-danger', disabled: busy, onClick: onDisable },
-                      '退出无痕',
+                      confirmBurn ? '确认退出并删除' : '退出无痕',
                     )
                   : null,
               ),

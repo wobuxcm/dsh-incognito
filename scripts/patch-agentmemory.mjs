@@ -13,7 +13,8 @@
  *   node scripts/patch-agentmemory.mjs --file PATH  target another copy
  */
 
-import { copyFile, readFile, stat, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { copyFile, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 
@@ -22,7 +23,9 @@ const MARK = '[dsh-incognito]'
 const TARGETS = [
   join(homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
   join(homedir(), '.npm-global', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
-  join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  ...(process.env.APPDATA?.trim()
+    ? [join(process.env.APPDATA.trim(), 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')]
+    : []),
 ]
 
 const PATCHES = [
@@ -32,6 +35,7 @@ const PATCHES = [
     find: '\tasync function post(path, body, signal) {\n',
     replace: [
       `\t// ${MARK} Shared per-session switch state, written by the dsh-incognito bundle.`,
+      '\tglobalThis.__DSH_INCOGNITO_HOOK__ = { version: 1, guards: ["observe", "session-start", "session-end", "pre-step"] };',
       '\tconst incognitoOf = (id) => {',
       '\t\ttry {',
       '\t\t\tconst shared = globalThis.__DSH_INCOGNITO__;',
@@ -143,6 +147,13 @@ async function main() {
   const backup = `${file}.bak`
 
   if (options.mode === 'restore') {
+    try {
+      await stat(backup)
+    } catch {
+      console.error(`未找到备份文件，无法还原：${backup}`)
+      process.exitCode = 2
+      return
+    }
     await copyFile(backup, file)
     console.log(`已还原：${file}\n来源：${backup}`)
     return
@@ -198,6 +209,17 @@ async function main() {
     return
   }
 
+  const tmpFile = `${file}.${process.pid}.${Date.now()}.tmp.mjs`
+  try {
+    await writeFile(tmpFile, crlf ? next.replaceAll('\n', '\r\n') : next, 'utf8')
+    execFileSync(process.execPath, ['--check', tmpFile], { stdio: 'pipe' })
+  } catch (error) {
+    await unlink(tmpFile).catch(() => {})
+    console.error(`补丁后语法校验失败，已中止写入：${String(error?.message ?? error)}`)
+    process.exitCode = 4
+    return
+  }
+
   try {
     await stat(backup)
     console.log(`备份已存在，保留原件：${backup}`)
@@ -206,8 +228,13 @@ async function main() {
     console.log(`已备份：${backup}`)
   }
 
-  await writeFile(file, crlf ? next.replaceAll('\n', '\r\n') : next, 'utf8')
-  console.log(`已写入 ${PATCHES.length} 处守卫：${file}`)
+  try {
+    await rename(tmpFile, file)
+  } catch (error) {
+    await unlink(tmpFile).catch(() => {})
+    throw error
+  }
+  console.log(`已写入 ${PATCHES.length} 处守卫并通过语法校验：${file}`)
   console.log('记忆开关生效需要重启 DSH 进程。')
 }
 

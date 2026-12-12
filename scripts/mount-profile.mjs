@@ -15,11 +15,11 @@
  */
 
 import { cp, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PACKAGE = 'dsh-incognito'
-const self = fileURLToPath(new URL('..', import.meta.url))
+const self = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
 function profileDir() {
   const explicit = process.env.DSH_PROFILE_DIR
@@ -58,6 +58,11 @@ async function status() {
 }
 
 async function mount(force) {
+  const norm = p => (process.platform === 'win32' ? resolve(p).toLowerCase() : resolve(p))
+  if (norm(self) === norm(target)) {
+    throw new Error(`禁止在已挂载目标目录内直接运行 mount-profile.mjs：${target}`)
+  }
+
   const manifest = await readManifest()
   manifest.dependencies ??= {}
   manifest.dsh ??= {}
@@ -79,19 +84,44 @@ async function mount(force) {
     console.log(`已备份清单：${manifestBackup}`)
   }
 
-  if (await exists(target)) {
-    const retired = `${target}.bak-incognito`
-    await rm(retired, { recursive: true, force: true })
-    await rename(target, retired)
-    console.log(`旧副本移到：${retired}`)
-  } else {
-    console.log('目录里还没有副本，直接写入。')
-  }
   await mkdir(dirname(target), { recursive: true })
-  await cp(self, target, {
+  const staging = `${target}.staging-${process.pid}`
+  await rm(staging, { recursive: true, force: true })
+  await cp(self, staging, {
     recursive: true,
-    filter: source => !source.includes('node_modules') && !source.endsWith('.bak'),
+    filter: source => {
+      const rel = relative(self, source)
+      if (!rel) return true
+      const first = rel.split(sep)[0]
+      if (first === 'node_modules' || first === '.git') return false
+      if (rel.endsWith('.bak')) return false
+      return true
+    },
   })
+  if (!(await exists(join(staging, 'package.json')))) {
+    await rm(staging, { recursive: true, force: true })
+    throw new Error('暂存副本缺少 package.json，已取消挂载。')
+  }
+
+  const retired = `${target}.bak-incognito`
+  let movedOld = false
+  try {
+    if (await exists(target)) {
+      await rm(retired, { recursive: true, force: true })
+      await rename(target, retired)
+      movedOld = true
+      console.log(`旧副本移到：${retired}`)
+    } else {
+      console.log('目录里还没有副本，直接写入。')
+    }
+    await rename(staging, target)
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true }).catch(() => {})
+    if (movedOld && !(await exists(target)) && (await exists(retired))) {
+      await rename(retired, target).catch(() => {})
+    }
+    throw error
+  }
   console.log(`已复制包：${target}`)
 
   manifest.dependencies[PACKAGE] = dependencySpec

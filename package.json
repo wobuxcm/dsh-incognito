@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "description": "Per-session incognito mode: memory in/out switches plus local burn-after-read for DeepSeek Harness.",
   "exports": {
     ".": "./index.js",

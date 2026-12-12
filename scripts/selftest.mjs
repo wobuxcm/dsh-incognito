@@ -223,6 +223,15 @@ await check('MCP 前缀工具名：注入关闭时拒绝 mcp__agentmemory__memor
   assert.equal(d2.kind, 'deny')
 })
 
+await check('MCP 含下划线服务器名与未知 memory_* 工具：失败即关闭拦截', async () => {
+  const d1 = await host.emit('tools/pre-execute', { name: 'mcp__agent_memory__memory_recall', agent: { session: { id: ids.a } } }, next)
+  const d2 = await host.emit('tools/pre-execute', { name: 'mcp__my_mem__memory_save', agent: { session: { id: ids.a } } }, next)
+  const d3 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_export', agent: { session: { id: ids.a } } }, next)
+  assert.equal(d1.kind, 'deny')
+  assert.equal(d2.kind, 'deny')
+  assert.equal(d3.kind, 'deny')
+})
+
 await check('MCP 前缀工具名：写入关闭时拒绝 mcp__agentmemory__memory_save 与 memory_consolidate', async () => {
   const d1 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_save', agent: { session: { id: ids.a } } }, next)
   const d2 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_consolidate', agent: { session: { id: ids.a } } }, next)
@@ -270,6 +279,22 @@ await check('阅后即焚关闭时退出不删除任何文件', async () => {
   assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), '关闭焚毁却删除了目录')
 })
 
+await check('/incognito off burn=off 覆盖宿主 burn=on，不删除文件', async () => {
+  await run('on inject=off write=off burn=on', ids.b)
+  const result = await run('off burn=off', ids.b)
+  assert.equal(result.kind, 'success', result.text)
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), 'off burn=off 却删除了目录')
+  assert.equal(registry(ids.b), undefined, '登记项未清除')
+})
+
+await check('登记表持久化到 sessions.json', async () => {
+  await run('on inject=on write=off burn=off', ids.b)
+  const persisted = JSON.parse(await readFile(join(root, 'dsh-incognito', 'sessions.json'), 'utf8'))
+  assert.equal(persisted.sessions[ids.b]?.injectMemory, true)
+  assert.equal(persisted.sessions[ids.b]?.writeMemory, false)
+  await run('off burn=off', ids.b)
+})
+
 await check('session/disposed 触发焚毁', async () => {
   await run('on', ids.b)
   await host.emit('session/disposed', { id: ids.b })
@@ -298,19 +323,38 @@ await check('焚毁审计日志已写入且重入归档未重复焚毁', async (
   assert.ok(archiveEmitCount >= 1, 'archiveSession 未触发重入路径')
 })
 
-await check('非法会话 id（含路径穿越字符）拒绝焚毁', async () => {
-  const evilId = '../escape'
-  globalThis.__DSH_INCOGNITO__.map.set(evilId, {
-    injectMemory: false,
-    writeMemory: false,
-    burnAfterRead: true,
-    since: Date.now(),
-    logPath: join(root, 'sessions', PROJECT, evilId, 'session.v4.jsonl.zstd'),
-  })
-  const result = await run('off', evilId)
-  assert.equal(result.kind, 'error')
-  assert.match(result.text, /非法路径字符|已拒绝删除/u)
-  globalThis.__DSH_INCOGNITO__.map.delete(evilId)
+await check('非法会话 id（路径穿越、末尾带点、Windows 保留名）均拒绝焚毁', async () => {
+  for (const evilId of ['../escape', '...', 'victim.', 'con', 'nul.txt']) {
+    globalThis.__DSH_INCOGNITO__.map.set(evilId, {
+      injectMemory: false,
+      writeMemory: false,
+      burnAfterRead: true,
+      since: Date.now(),
+      logPath: join(root, 'sessions', PROJECT, evilId, 'session.v4.jsonl.zstd'),
+    })
+    const result = await run('off', evilId)
+    assert.equal(result.kind, 'error', `未拒绝非法 id: ${evilId}`)
+    assert.match(result.text, /非法路径字符|保留名|已拒绝删除/u)
+    globalThis.__DSH_INCOGNITO__.map.delete(evilId)
+  }
+})
+
+await check('交互提问被用户取消（ASK_ABORTED）时不开启无痕模式', async () => {
+  const prevAsk = services.userQuestions.ask
+  services.userQuestions.ask = async () => {
+    const err = new Error('aborted')
+    err.code = 'ASK_ABORTED'
+    throw err
+  }
+  try {
+    const cancelId = 'sess-cancel-test'
+    const result = await run('', cancelId)
+    assert.equal(result.kind, 'success', result.text)
+    assert.match(result.text, /已取消/u)
+    assert.equal(registry(cancelId), undefined, '取消交互却开启了无痕')
+  } finally {
+    services.userQuestions.ask = prevAsk
+  }
 })
 
 await check('status 能识别未打补丁的集成', async () => {
