@@ -35,7 +35,6 @@ const PATCHES = [
     find: '\tasync function post(path, body, signal) {\n',
     replace: [
       `\t// ${MARK} Shared per-session switch state, written by the dsh-incognito bundle.`,
-      '\tglobalThis.__DSH_INCOGNITO_HOOK__ = { version: 1, guards: ["observe", "session-start", "session-end", "pre-step"] };',
       '\tconst incognitoOf = (id) => {',
       '\t\ttry {',
       '\t\t\tconst shared = globalThis.__DSH_INCOGNITO__;',
@@ -51,12 +50,24 @@ const PATCHES = [
     ].join('\n'),
   },
   {
+    id: 'handshake',
+    marker: `\t// ${MARK} Runtime handshake`,
+    find: '\tasync function post(path, body, signal) {\n',
+    replace: [
+      `\t// ${MARK} Runtime handshake`,
+      '\tglobalThis.__DSH_INCOGNITO_HOOK__ = { version: 1, active: new Set(), spoolDir: () => (typeof spoolDir === "function" ? spoolDir() : undefined) };',
+      '\tasync function post(path, body, signal) {',
+      '',
+    ].join('\n'),
+  },
+  {
     id: 'observe',
     marker: `\t\t// ${MARK} Memory-write-off sessions report nothing`,
     find: '\tfunction observe(session, state, event, hookType, data) {\n',
     replace: [
       '\tfunction observe(session, state, event, hookType, data) {',
       `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write.`,
+      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("observe");',
       '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
       '',
     ].join('\n'),
@@ -67,6 +78,8 @@ const PATCHES = [
     find: '\t\t\tenqueue(current, async () => {\n',
     replace: [
       `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
+      '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
+      '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }',
       '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
       '',
     ].join('\n'),
@@ -77,6 +90,7 @@ const PATCHES = [
     find: '\t\tenqueue(state, () => post("/session/end", { sessionId: id }));\n',
     replace: [
       `\t\t// ${MARK} A memory-write-off session never reports its end.`,
+      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
       '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
       '',
     ].join('\n'),
@@ -88,6 +102,7 @@ const PATCHES = [
     scope: '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {\n',
     replace: [
       `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context.`,
+      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("pre-step");',
       '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
       '\t\tconst decision = await next();',
       '',
@@ -183,6 +198,7 @@ async function main() {
   }
 
   let next = text
+  let applied = 0
   const missing = []
   for (const patch of PATCHES) {
     if (guarded(patch)) continue
@@ -200,6 +216,7 @@ async function main() {
       continue
     }
     next = next.slice(0, at) + patch.replace + next.slice(at + patch.find.length)
+    applied += 1
   }
 
   if (missing.length > 0) {
@@ -234,7 +251,7 @@ async function main() {
     await unlink(tmpFile).catch(() => {})
     throw error
   }
-  console.log(`已写入 ${PATCHES.length} 处守卫并通过语法校验：${file}`)
+  console.log(`已写入 ${applied} 处守卫（总计 ${PATCHES.length}/${PATCHES.length}）并通过语法校验：${file}`)
   console.log('记忆开关生效需要重启 DSH 进程。')
 }
 

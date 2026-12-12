@@ -55,32 +55,36 @@ window.__ModuleLoader__.load({
       sessionUiState.set(sessionId, next)
     }
 
-    function parseModeSegment(segment) {
-      if (typeof segment !== 'string') return null
-      const inj = /记忆带入=(开|关)/u.exec(segment)
-      const wrt = /记忆写入=(开|关)/u.exec(segment)
-      const brn = /阅后即焚=(开|关)/u.exec(segment)
-      if (!inj || !wrt || !brn) return null
+    function coerceModeObj(raw) {
+      if (!raw || typeof raw !== 'object') return null
+      if (
+        typeof raw.injectMemory !== 'boolean' ||
+        typeof raw.writeMemory !== 'boolean' ||
+        typeof raw.burnAfterRead !== 'boolean'
+      ) {
+        return null
+      }
       return {
-        injectMemory: inj[1] === '开',
-        writeMemory: wrt[1] === '开',
-        burnAfterRead: brn[1] === '开',
+        injectMemory: raw.injectMemory,
+        writeMemory: raw.writeMemory,
+        burnAfterRead: raw.burnAfterRead,
       }
     }
 
-    function parseStatusText(text) {
+    function parseStatusJson(text) {
       if (typeof text !== 'string' || !text) return null
-      const activeMatch = /当前会话：无痕模式已开启（([^）]+)）/u.exec(text)
-      const inactiveMatch = /当前会话：不在无痕模式/u.test(text)
-      const defaultMatch = /本机默认：([^\r\n]+)/u.exec(text)
-      const defaults = defaultMatch ? parseModeSegment(defaultMatch[1]) : null
-      if (activeMatch) {
-        return { active: true, mode: parseModeSegment(activeMatch[1]), defaults }
+      try {
+        const data = JSON.parse(text)
+        if (!data || typeof data !== 'object') return null
+        return {
+          active: typeof data.active === 'boolean' ? data.active : null,
+          mode: coerceModeObj(data.mode),
+          defaults: coerceModeObj(data.defaults),
+          hook: data.hook && typeof data.hook === 'object' ? data.hook : null,
+        }
+      } catch {
+        return null
       }
-      if (inactiveMatch) {
-        return { active: false, mode: null, defaults }
-      }
-      return defaults ? { active: null, mode: null, defaults } : null
     }
 
     const STYLE_ID = 'dsh-incognito-client-styles'
@@ -132,7 +136,6 @@ window.__ModuleLoader__.load({
   position: fixed;
   z-index: 9999;
   width: 300px;
-  max-height: calc(100vh - 16px);
   overflow-y: auto;
   box-sizing: border-box;
   padding: 14px;
@@ -350,11 +353,12 @@ window.__ModuleLoader__.load({
       if (left < VIEWPORT_PAD) left = VIEWPORT_PAD
       if (left + width > vw - VIEWPORT_PAD) left = Math.max(VIEWPORT_PAD, vw - width - VIEWPORT_PAD)
       const top = Math.min(Math.max(VIEWPORT_PAD, rect.bottom + 8), Math.max(VIEWPORT_PAD, vh - 120))
-      return { top: Math.round(top), left: Math.round(left), width }
+      const maxHeight = Math.max(120, Math.round(vh - top - VIEWPORT_PAD))
+      return { top: Math.round(top), left: Math.round(left), width, maxHeight }
     }
 
     function IncognitoHeaderButton(props) {
-      const { sessionId, execute } = props
+      const { sessionId, execute, subscribeUpdates } = props
       const initial = getSessionState(sessionId)
       const [open, setOpen] = React.useState(false)
       const [popPos, setPopPos] = React.useState(null)
@@ -372,8 +376,8 @@ window.__ModuleLoader__.load({
 
       const applyHostStatus = React.useCallback(
         (text, forSessionId = sessionIdRef.current, { forceMode = false } = {}) => {
-          const parsed = parseStatusText(text)
-          if (!parsed) return false
+          const parsed = parseStatusJson(text)
+          if (!parsed) return null
           if (parsed.defaults) {
             hostDefaults = { ...parsed.defaults }
           }
@@ -387,7 +391,7 @@ window.__ModuleLoader__.load({
               setActive(true)
               setMode(nextMode)
             }
-            return true
+            return parsed
           }
           if (parsed.active === false) {
             const cached = getSessionState(forSessionId)
@@ -398,11 +402,26 @@ window.__ModuleLoader__.load({
               setActive(false)
               setMode(nextMode)
             }
-            return true
+            return parsed
           }
-          return false
+          return parsed
         },
         [],
+      )
+
+      const fetchHostStatus = React.useCallback(
+        (forSessionId = sessionIdRef.current, opts) => {
+          if (!forSessionId || typeof executeRef.current !== 'function') return Promise.resolve(null)
+          return Promise.resolve(executeRef.current('/incognito status json'))
+            .then(res => {
+              if (res?.ok && res.value?.kind === 'success') {
+                return applyHostStatus(res.value.text, forSessionId, opts)
+              }
+              return null
+            })
+            .catch(() => null)
+        },
+        [applyHostStatus],
       )
 
       // Sync local React state & hydrate true host state on mount / session switch
@@ -416,44 +435,41 @@ window.__ModuleLoader__.load({
         setConfirmBurn(false)
         setNotice(null)
 
-        if (!targetSessionId || typeof executeRef.current !== 'function') return
         let cancelled = false
-        Promise.resolve(executeRef.current('/incognito status'))
-          .then(res => {
-            if (cancelled) return
-            if (res?.ok && res.value?.kind === 'success') {
-              applyHostStatus(res.value.text, targetSessionId)
-            }
-          })
-          .catch(() => {
-            /* keep cached/fallback state when host is temporarily unavailable */
-          })
+        fetchHostStatus(targetSessionId).then(parsed => {
+          if (cancelled || !parsed) return
+        })
         return () => {
           cancelled = true
         }
-      }, [sessionId, applyHostStatus])
+      }, [sessionId, fetchHostStatus])
 
       // Also refresh from host whenever the popover opens (catches CLI /incognito changes)
       React.useEffect(() => {
-        if (!open || !sessionId || typeof executeRef.current !== 'function') return
-        const targetSessionId = sessionId
-        let cancelled = false
-        Promise.resolve(executeRef.current('/incognito status'))
-          .then(res => {
-            if (cancelled) return
-            if (res?.ok && res.value?.kind === 'success') {
-              applyHostStatus(res.value.text, targetSessionId)
-            }
-          })
-          .catch(() => {
-            /* ignore transient sync error while opening */
-          })
-        return () => {
-          cancelled = true
-        }
-      }, [open, sessionId, applyHostStatus])
+        if (!open || !sessionId) return
+        fetchHostStatus(sessionId)
+      }, [open, sessionId, fetchHostStatus])
 
-      // Position fixed popover relative to header button; recalculate on resize / scroll / reflow
+      // Refresh on window focus, visibilitychange, and host-pushed session message updates
+      React.useEffect(() => {
+        if (!sessionId) return
+        const sync = () => {
+          if (sessionIdRef.current === sessionId) fetchHostStatus(sessionId)
+        }
+        const onVisibility = () => {
+          if (typeof document !== 'undefined' && document.visibilityState === 'visible') sync()
+        }
+        window.addEventListener('focus', sync)
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+        const unsubscribe = typeof subscribeUpdates === 'function' ? subscribeUpdates(sessionId, sync) : null
+        return () => {
+          window.removeEventListener('focus', sync)
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+          if (typeof unsubscribe === 'function') unsubscribe()
+        }
+      }, [sessionId, subscribeUpdates, fetchHostStatus])
+
+      // Position fixed popover relative to header button; poll via rAF while open to catch pure-position shifts
       React.useLayoutEffect(() => {
         if (!open) {
           setPopPos(null)
@@ -463,7 +479,12 @@ window.__ModuleLoader__.load({
         const update = () => {
           const next = computePopoverPos(wrapRef.current)
           setPopPos(prev =>
-            prev && next && prev.top === next.top && prev.left === next.left && prev.width === next.width
+            prev &&
+            next &&
+            prev.top === next.top &&
+            prev.left === next.left &&
+            prev.width === next.width &&
+            prev.maxHeight === next.maxHeight
               ? prev
               : next,
           )
@@ -477,10 +498,19 @@ window.__ModuleLoader__.load({
           if (wrapRef.current) ro.observe(wrapRef.current)
           if (typeof document !== 'undefined' && document.body) ro.observe(document.body)
         }
+        let rafId = null
+        const tick = () => {
+          update()
+          rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(tick) : null
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(tick)
+        }
         return () => {
           window.removeEventListener('resize', update)
           window.removeEventListener('scroll', update, true)
           if (ro) ro.disconnect()
+          if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
         }
       }, [open])
 
@@ -558,21 +588,56 @@ window.__ModuleLoader__.load({
         })
       }
 
-      const onDisable = () => {
-        if (mode.burnAfterRead && !confirmBurn) {
-          setConfirmBurn(true)
-          setNotice({ err: true, text: '阅后即焚已开启：再次点击将退出无痕并永久删除本会话本地记录。' })
-          return
-        }
-        const snapshot = { ...mode }
-        setConfirmBurn(false)
-        const burnArg = snapshot.burnAfterRead ? 'burn=on' : 'burn=off'
-        runCmd(`/incognito off ${burnArg}`, (value, { targetSessionId, stillCurrent }) => {
+      const executeDisable = (burnOffOnly, snapshot) => {
+        // Never pass burn=on from the client; only pass burn=off when the user explicitly turned burn off.
+        const cmd = burnOffOnly ? '/incognito off burn=off' : '/incognito off'
+        runCmd(cmd, (value, { targetSessionId, stillCurrent }) => {
           setSessionState(targetSessionId, { active: false, mode: snapshot, dirty: false })
           if (stillCurrent) {
             setActive(false)
+            setConfirmBurn(false)
             setNotice({ err: false, text: value?.text || '已退出无痕模式' })
           }
+        })
+      }
+
+      const onDisable = async () => {
+        const snapshot = { ...mode }
+        if (!snapshot.burnAfterRead) {
+          setConfirmBurn(false)
+          executeDisable(true, snapshot)
+          return
+        }
+        if (confirmBurn) {
+          setConfirmBurn(false)
+          executeDisable(false, snapshot)
+          return
+        }
+        // First click when UI burnAfterRead is true: query host's real burn state before deciding to confirm.
+        const targetSessionId = sessionId
+        setBusy(true)
+        setNotice(null)
+        let hostStatus = null
+        try {
+          hostStatus = await fetchHostStatus(targetSessionId)
+        } finally {
+          if (sessionIdRef.current === targetSessionId) setBusy(false)
+        }
+        if (sessionIdRef.current !== targetSessionId) return
+        if (hostStatus && hostStatus.active === false) {
+          setNotice({ err: false, text: '当前会话已不在无痕模式。' })
+          return
+        }
+        if (hostStatus && hostStatus.mode && hostStatus.mode.burnAfterRead === false) {
+          executeDisable(false, { ...snapshot, burnAfterRead: false })
+          return
+        }
+        setConfirmBurn(true)
+        setNotice({
+          err: true,
+          text: hostStatus
+            ? '宿主已开启阅后即焚：再次点击将退出无痕并永久删除本会话本地记录。'
+            : '无法确认宿主阅后即焚状态（按会删除处理）：再次点击将退出无痕。',
         })
       }
 
@@ -591,11 +656,15 @@ window.__ModuleLoader__.load({
       }
 
       const onCheckStatus = () => {
-        runCmd('/incognito status', (value, { targetSessionId, stillCurrent }) => {
-          applyHostStatus(value?.text, targetSessionId, { forceMode: true })
+        runCmd('/incognito status json', (value, { targetSessionId, stillCurrent }) => {
+          const parsed = applyHostStatus(value?.text, targetSessionId, { forceMode: true })
           if (stillCurrent) {
-            const firstLine = typeof value?.text === 'string' ? value.text.split(/\r?\n/u)[0] : ''
-            setNotice({ err: false, text: firstLine || '已与宿主状态同步' })
+            const summary = parsed
+              ? parsed.active
+                ? `已同步：无痕已开启（阅后即焚=${parsed.mode?.burnAfterRead ? '开' : '关'}）`
+                : '已同步：当前会话未开启无痕'
+              : '已与宿主状态同步'
+            setNotice({ err: false, text: summary })
           }
         })
       }
@@ -641,6 +710,7 @@ window.__ModuleLoader__.load({
                   top: `${popPos.top}px`,
                   left: `${popPos.left}px`,
                   width: `${popPos.width}px`,
+                  maxHeight: `${popPos.maxHeight}px`,
                 },
               },
               h(
@@ -721,11 +791,37 @@ window.__ModuleLoader__.load({
     const inject = ['slots', 'remote', 'remote.commands']
 
     function apply(ctx) {
+      const updateListeners = new Map()
+      const notifySession = id => {
+        if (!id) return
+        const set = updateListeners.get(id)
+        if (set) for (const fn of set) fn()
+      }
+      const subscribeUpdates = (id, fn) => {
+        if (!id || typeof fn !== 'function') return () => {}
+        let set = updateListeners.get(id)
+        if (!set) {
+          set = new Set()
+          updateListeners.set(id, set)
+        }
+        set.add(fn)
+        return () => {
+          set.delete(fn)
+          if (set.size === 0) updateListeners.delete(id)
+        }
+      }
+
+      if (typeof ctx.on === 'function') {
+        ctx.on('session/entry', payload => notifySession(payload?.sessionId ?? payload?.session?.id))
+        ctx.on('session/updated', payload => notifySession(payload?.sessionId ?? payload?.session?.id))
+      }
+
       ctx.effect(() => {
         const removeStyle = mountStyle()
         return () => {
           removeStyle()
           sessionUiState.clear()
+          updateListeners.clear()
           hostDefaults = { ...FALLBACK_DEFAULTS }
         }
       })
@@ -738,6 +834,7 @@ window.__ModuleLoader__.load({
             inject: sessionId => ({
               sessionId,
               execute: line => ctx.remote.commands.execute(sessionId, line, []),
+              subscribeUpdates,
             }),
           },
           IncognitoHeaderButton,

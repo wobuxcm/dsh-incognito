@@ -15,10 +15,10 @@
 ```
 /incognito                  交互选择本次会话的三个开关
 /incognito on               按默认组合开启（可带参数：on inject=on burn=off）
-/incognito off              退出无痕；阅后即焚开着就立刻焚毁
-/incognito status           当前状态、三个开关、日志路径
+/incognito off              退出无痕；阅后即焚开着就立刻焚毁（可带 burn=off 覆盖本次不删）
+/incognito status           当前状态、三个开关、日志路径（可带 json 输出结构化对象）
 /incognito default          查看默认组合
-/incognito default inject=on write=off burn=on
+/incognito default inject=on write=off burn=on auto=off   修改默认组合及新会话自动开启
 /incognito burn             标记为待焚毁（下次释放时删）
 /incognito burn now         立刻焚毁（先归档停写，再删文件）
 /incognito logs             最近的焚毁审计
@@ -27,7 +27,7 @@
 取值接受 `on|off|true|false|1|0|开|关|启用|关闭`，键接受 `inject|write|burn|记忆|带入|写入|焚`。
 子命令支持中文别名：`/incognito 开`、`/incognito 状态`、`/incognito 焚`、`/incognito 默认`、`/incognito 日志`。
 
-默认组合存在 `$DSH_HOME/incognito.config.json`，焚毁审计写在 `$DSH_HOME/dsh-incognito/burn.log`。
+默认组合存在 `$DSH_HOME/incognito.config.json`，活跃会话与待焚毁队列持久化在 `$DSH_HOME/dsh-incognito/sessions.json`（仅保存开关与时间戳，不保存工作目录或日志路径；`burn=off` 会话释放时自动清除），焚毁审计写在 `$DSH_HOME/dsh-incognito/burn.log`（路径已脱敏）。
 
 ## 装法
 
@@ -54,10 +54,11 @@ node scripts/mount-profile.mjs --unmount  # 撤回
 | 守卫 | 位置 | 作用 |
 | --- | --- | --- |
 | `helper` | `post()` 之前 | 读 `globalThis.__DSH_INCOGNITO__` |
-| `observe` | `observe()` 开头 | spool 落盘之前就返回 |
-| `session-start` | `sessionState()` | 不向 daemon 注册会话 |
-| `session-end` | `finish()` | 不上报会话结束 |
-| `pre-step` | `agent/pre-step` | 记忆带入关时不取 `/context` |
+| `handshake` | `post()` 之前（`helper` 之后） | 写入运行时握手 `globalThis.__DSH_INCOGNITO_HOOK__`，支持旧版 5 处补丁增量升级 |
+| `observe` | `observe()` 开头 | spool 落盘之前就返回，并向握手登记 `observe` |
+| `session-start` | `sessionState()` | 不向 daemon 注册会话，并向握手登记 `session-start` |
+| `session-end` | `finish()` | 不上报会话结束，并向握手登记 `session-end` |
+| `pre-step` | `agent/pre-step` | 记忆带入关时不取 `/context`，并向握手登记 `pre-step` |
 
 ```bash
 node scripts/patch-agentmemory.mjs --check   # 只体检
@@ -83,9 +84,8 @@ AGENTMEMORY_HOOK=<path to dsh.mjs> node scripts/selftest.mjs   # 连拦截一起
 
 ## 边界
 
-- 焚毁只删**本会话目录**与它的投影缓存（`storages/session_projcache/sessions/<id>.json`）。
-  `cache/attachments` 是内容寻址、跨会话共享的，动它会连坐别人的记录，所以不碰；若启用了 `dsh-session-query-sqlite` 全文读模型，其 SQLite 索引行需待索引刷新后自然失效。
-- 焚毁不追回已经写进 `127.0.0.1:3111` 的记忆——那是上一个开关管的事。另注意：新建会话瞬间 `session/created` 可能在用户输入 `/incognito` 前已发送 `/session/start`，开启无痕后所有后续观察记录、工具调用与 `/session/end` 均会被阻断。
+- 焚毁会删除**本会话目录**、投影缓存（`storages/session_projcache/sessions/<id>.json`）、spool 中该会话的未发送记录，并按引用计数清理仅被本会话引用的 `cache/attachments` 孤立附件（跨会话共享或扫描超时/出错时保守保留）；若宿主暴露 `sessionQuery`/`sessionSearch`/`sessionIndex` 删除接口会同步调用，否则不直接触碰 SQLite 文件（需待索引刷新后自然失效）。
+- 焚毁不追回已经写进 `127.0.0.1:3111` 的记忆——那是 `writeMemory` 管的事。如需从新会话创建瞬间就阻断 `/session/start`，可执行 `/incognito default auto=on` 开启 `autoEnableNewSessions`；开启无痕或焚毁时也会清理 spool 中尚未发出的本会话待发项。
+- Shell / 网络类工具在 `tools/pre-execute` 中会按关键字尽力拦截对 `127.0.0.1:3111`/`localhost:3111` 与 `agentmemory` CLI 的直连（属于尽力层，彻底防绕过需在守护进程侧加会话级鉴权）。
 - 只影响被登记的那一个会话；普通会话的行 `incognito` 不存在，任何路径都不会碰它。
-- 记忆写入的拦截依赖 `dsh.mjs` 的补丁。补丁没打时，`/incognito` 仍能挡住工具调用，
-  但拦不住 `agentmemory-hooks` 的自动上报——`/incognito status` 会提示这一点。
+- 记忆写入的拦截依赖 `dsh.mjs` 的 6 处补丁（含 `handshake` 运行时握手）。补丁没打或未重启 DSH 时，`/incognito` 仍能挡住工具调用，但拦不住 `agentmemory-hooks` 的自动上报——`/incognito status` 会明确提示。

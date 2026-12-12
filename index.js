@@ -13,7 +13,7 @@
  * @module dsh-incognito
  */
 
-import { appendFile, lstat, mkdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
 
@@ -46,7 +46,20 @@ function rawToolName(name) {
   return name
 }
 
-function isMemoryToolDenied(entry, rawName) {
+const SHELL_OR_NET_TOOL = /(?:^|[_-])(?:bash|sh|shell|cmd|powershell|pwsh|terminal|exec|run_command|fetch|http|curl|web_fetch|request)$/iu
+const DIRECT_AGENTMEMORY_RE = /(?:(?:127\.0\.0\.1|localhost|\[::1\]):3111\b|\bagentmemory\b)/iu
+
+function serializeToolInput(rawInput) {
+  if (typeof rawInput === 'string') return rawInput
+  if (rawInput == null) return ''
+  try {
+    return JSON.stringify(rawInput)
+  } catch {
+    return String(rawInput)
+  }
+}
+
+function isMemoryToolDenied(entry, rawName, rawInput) {
   const tool = rawToolName(rawName)
   if (!tool) return undefined
   if (entry.injectMemory !== true && RECALL_TOOLS.has(tool)) {
@@ -55,13 +68,20 @@ function isMemoryToolDenied(entry, rawName) {
   if (entry.writeMemory !== true && WRITE_TOOLS.has(tool)) {
     return '无痕模式已关闭记忆写入：本会话不写入共享记忆。'
   }
-  // Fail closed for any unknown `memory_*` tool when writeMemory (or both) is off.
-  if (tool.startsWith('memory_') && !RECALL_TOOLS.has(tool)) {
+  // Fail closed for any unknown `memory_*` tool when either memory switch is off.
+  if (tool.startsWith('memory_') && !RECALL_TOOLS.has(tool) && !WRITE_TOOLS.has(tool)) {
     if (entry.writeMemory !== true) {
       return `无痕模式已关闭记忆写入：已默认拦截未知记忆工具 ${tool}。`
     }
     if (entry.injectMemory !== true) {
       return `无痕模式已关闭记忆带入：已默认拦截未知记忆工具 ${tool}。`
+    }
+  }
+  // Best-effort guard: block shell / HTTP tools attempting direct access to AgentMemory daemon or CLI.
+  if ((entry.writeMemory !== true || entry.injectMemory !== true) && SHELL_OR_NET_TOOL.test(tool)) {
+    const serialized = serializeToolInput(rawInput)
+    if (serialized && DIRECT_AGENTMEMORY_RE.test(serialized)) {
+      return '无痕模式已拦截可能直连 AgentMemory 服务或 CLI 的命令/请求。'
     }
   }
   return undefined
@@ -107,6 +127,7 @@ const auditPath = () => join(stateDir(), 'burn.log')
 const sessionsStatePath = () => join(stateDir(), 'sessions.json')
 const sessionsRoot = () => resolve(join(dshHome(), 'sessions'))
 const projCachePath = id => join(dshHome(), 'storages', 'session_projcache', 'sessions', `${id}.json`)
+const attachmentsDir = () => join(dshHome(), 'cache', 'attachments')
 
 // ---------------------------------------------------------------------------
 // Shared per-session state (read by the AgentMemory integration)
@@ -164,16 +185,63 @@ function coerceMode(raw) {
   return mode
 }
 
-async function readDefaultMode() {
-  try {
-    return coerceMode(JSON.parse(await readFile(configPath(), 'utf8')))
-  } catch {
-    return { ...DEFAULTS }
+function coerceConfig(raw) {
+  return {
+    ...coerceMode(raw),
+    autoEnableNewSessions: typeof raw?.autoEnableNewSessions === 'boolean' ? raw.autoEnableNewSessions : false,
   }
 }
 
+async function readConfig() {
+  try {
+    return coerceConfig(JSON.parse(await readFile(configPath(), 'utf8')))
+  } catch {
+    return coerceConfig(null)
+  }
+}
+
+async function readDefaultMode() {
+  return coerceMode(await readConfig())
+}
+
+function syncRegistryConfig(cfg) {
+  const reg = registry()
+  reg.autoEnable = Boolean(cfg.autoEnableNewSessions)
+  reg.defaultMode = coerceMode(cfg)
+}
+
 const pendingBurns = new Map()
+const retryTimers = new Map()
+const MAX_BURN_RETRIES = 6
+const BASE_BURN_RETRY_MS = 30_000
 let stateWriteChain = Promise.resolve()
+
+function clearRetryTimer(id) {
+  const timer = retryTimers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    retryTimers.delete(id)
+  }
+}
+
+function clearAllRetryTimers() {
+  for (const timer of retryTimers.values()) clearTimeout(timer)
+  retryTimers.clear()
+}
+
+function schedulePendingBurnRetry(ctx, id, attempt = 0) {
+  if (attempt >= MAX_BURN_RETRIES || !pendingBurns.has(id)) return
+  clearRetryTimer(id)
+  const delay = BASE_BURN_RETRY_MS * (2 ** attempt)
+  const timer = setTimeout(() => {
+    retryTimers.delete(id)
+    const record = pendingBurns.get(id)
+    if (!record) return
+    retryPendingBurn(ctx, id, record, attempt + 1).catch(() => {})
+  }, delay)
+  if (typeof timer.unref === 'function') timer.unref()
+  retryTimers.set(id, timer)
+}
 
 async function atomicWriteJson(target, payload) {
   let temporary
@@ -192,11 +260,23 @@ async function atomicWriteJson(target, payload) {
 function serializeRegistryState() {
   const sessions = {}
   for (const [id, entry] of registry().map.entries()) {
-    if (entry && typeof entry === 'object') sessions[id] = entry
+    if (!entry || typeof entry !== 'object') continue
+    sessions[id] = {
+      injectMemory: Boolean(entry.injectMemory),
+      writeMemory: Boolean(entry.writeMemory),
+      burnAfterRead: Boolean(entry.burnAfterRead),
+      since: typeof entry.since === 'number' ? entry.since : Date.now(),
+    }
   }
   const pending = {}
   for (const [id, record] of pendingBurns.entries()) {
-    if (record && typeof record === 'object') pending[id] = record
+    if (!record || typeof record !== 'object') continue
+    pending[id] = {
+      id,
+      directory: record.directory,
+      reason: record.reason,
+      since: record.since,
+    }
   }
   return { version: 1, sessions, pendingBurns: pending }
 }
@@ -210,6 +290,9 @@ function persistRuntimeState() {
 }
 
 async function hydrateRuntimeState(ctx) {
+  const cfg = await readConfig()
+  syncRegistryConfig(cfg)
+
   let parsed
   try {
     parsed = JSON.parse(await readFile(sessionsStatePath(), 'utf8'))
@@ -224,8 +307,6 @@ async function hydrateRuntimeState(ctx) {
       map.set(id, {
         ...coerceMode(raw),
         since: typeof raw.since === 'number' ? raw.since : Date.now(),
-        cwd: typeof raw.cwd === 'string' ? raw.cwd : undefined,
-        logPath: typeof raw.logPath === 'string' ? raw.logPath : undefined,
       })
     }
   }
@@ -233,15 +314,17 @@ async function hydrateRuntimeState(ctx) {
     for (const [id, record] of Object.entries(parsed.pendingBurns)) {
       if (!record || typeof record !== 'object') continue
       pendingBurns.set(id, record)
-      retryPendingBurn(ctx, id, record).catch(() => {})
+      await retryPendingBurn(ctx, id, record, 0).catch(() => {})
     }
   }
 }
 
 async function writeDefaultMode(patch) {
-  const next = coerceMode({ ...(await readDefaultMode()), ...patch })
-  const persisted = await atomicWriteJson(configPath(), next)
-  return { mode: next, persisted }
+  const current = await readConfig()
+  const nextCfg = coerceConfig({ ...current, ...patch })
+  const persisted = await atomicWriteJson(configPath(), nextCfg)
+  if (persisted) syncRegistryConfig(nextCfg)
+  return { mode: coerceMode(nextCfg), config: nextCfg, persisted }
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +349,11 @@ const KEY_ALIASES = new Map([
   ['burn-after-read', 'burnAfterRead'],
   ['焚', 'burnAfterRead'],
   ['焚毁', 'burnAfterRead'],
+  ['auto', 'autoEnableNewSessions'],
+  ['autoenable', 'autoEnableNewSessions'],
+  ['auto-enable', 'autoEnableNewSessions'],
+  ['autoenablenewsessions', 'autoEnableNewSessions'],
+  ['自动', 'autoEnableNewSessions'],
 ])
 
 function parseBoolean(word) {
@@ -344,27 +432,38 @@ async function logPathOf(ctx, id) {  const persistence = service(ctx, 'sessionPe
   }
 }
 
-/** All 5 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
+/** All 6 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
 const HOOK_MARKERS = [
   '// [dsh-incognito] Shared per-session switch state',
+  '// [dsh-incognito] Runtime handshake',
   '// [dsh-incognito] Memory-write-off sessions report nothing',
   '// [dsh-incognito] A memory-write-off session never registers',
   '// [dsh-incognito] A memory-write-off session never reports its end',
   '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context',
 ]
 
+const REQUIRED_GUARDS = ['observe', 'session-start', 'session-end', 'pre-step']
 const HOOK_HANDSHAKE_KEY = '__DSH_INCOGNITO_HOOK__'
+
+function toGuardSet(value) {
+  if (value instanceof Set) return value
+  if (Array.isArray(value)) return new Set(value)
+  return new Set()
+}
 
 function runtimeHookHandshake() {
   try {
     const hs = globalThis[HOOK_HANDSHAKE_KEY]
-    if (hs && typeof hs === 'object' && Array.isArray(hs.guards)) {
-      return { live: true, guards: hs.guards }
+    if (hs && typeof hs === 'object') {
+      const merged = new Set([...toGuardSet(hs.guards), ...toGuardSet(hs.active)])
+      const active = [...merged]
+      const complete = REQUIRED_GUARDS.every(g => merged.has(g))
+      return { live: true, complete, active }
     }
   } catch {
     /* ignore */
   }
-  return { live: false, guards: [] }
+  return { live: false, complete: false, active: [] }
 }
 
 const HOOK_CANDIDATES = [
@@ -515,15 +614,18 @@ async function burn(ctx, id, reason) {
   return task
 }
 
-async function retryPendingBurn(ctx, id, record) {
-  if (!record?.directory) {
+async function retryPendingBurn(ctx, id, record, attempt = 0) {
+  if (!record || record.id !== id || typeof record.directory !== 'string' || !record.directory) {
     pendingBurns.delete(id)
+    clearRetryTimer(id)
     await persistRuntimeState()
+    await audit(`burn-retry session=${id} ok=false problem=invalid-or-mismatched-record`)
     return
   }
   const problem = await sessionDirProblem(record.directory, id)
   if (problem) {
     pendingBurns.delete(id)
+    clearRetryTimer(id)
     await persistRuntimeState()
     await audit(`burn-retry session=${id} ok=false problem=${problem}`)
     return
@@ -535,7 +637,8 @@ async function retryPendingBurn(ctx, id, record) {
   } catch (error) {
     problems.push(`session-dir:${String(error?.code ?? error?.message ?? error)}`)
   }
-  const cache = record.cache || projCachePath(id)
+  // Always compute projcache path from validated session id; never trust persisted record.cache.
+  const cache = projCachePath(id)
   try {
     await rm(cache, { force: true, maxRetries: 6, retryDelay: 200 })
     if (await pathStillExists(cache)) problems.push('projcache-still-exists')
@@ -545,10 +648,194 @@ async function retryPendingBurn(ctx, id, record) {
   const ok = problems.length === 0
   if (ok) {
     pendingBurns.delete(id)
+    clearRetryTimer(id)
     if (entryFor(id)?.burnAfterRead === true) registry().map.delete(id)
     await persistRuntimeState()
+  } else {
+    schedulePendingBurnRetry(ctx, id, attempt)
   }
-  await audit(`burn-retry session=${id} reason=${record.reason ?? 'startup'} ok=${ok} problems=${JSON.stringify(problems)}`)
+  await audit(`burn-retry session=${id} reason=${record.reason ?? 'startup'} attempt=${attempt} ok=${ok} problems=${JSON.stringify(problems)}`)
+}
+
+async function purgeSessionSpool(id) {
+  if (!id) return 0
+  let dir
+  try {
+    dir = globalThis[HOOK_HANDSHAKE_KEY]?.spoolDir?.()
+  } catch {
+    /* ignore */
+  }
+  if (!dir) dir = process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR?.trim()
+  if (!dir) return 0
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return 0
+  }
+  let purged = 0
+  for (const item of entries) {
+    if (!item.isFile() || !item.name.endsWith('.jsonl')) continue
+    const filePath = join(dir, item.name)
+    try {
+      const content = await readFile(filePath, 'utf8')
+      if (!content.includes(id)) continue
+      const lines = content.split('\n')
+      const kept = []
+      let droppedHere = 0
+      for (const line of lines) {
+        if (!line.trim()) continue
+        try {
+          const rec = JSON.parse(line)
+          if (rec?.body?.sessionId === id || rec?.sessionId === id) {
+            droppedHere += 1
+            continue
+          }
+        } catch {
+          /* preserve malformed lines untouched */
+        }
+        kept.push(line)
+      }
+      if (droppedHere > 0) {
+        const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+        await writeFile(tmp, kept.length ? `${kept.join('\n')}\n` : '', 'utf8')
+        try {
+          await rename(tmp, filePath)
+          purged += droppedHere
+        } catch {
+          await unlink(tmp).catch(() => {})
+        }
+      }
+    } catch {
+      /* spool file may have been drained/removed concurrently */
+    }
+  }
+  return purged
+}
+
+const ATTACHMENT_HASH_RE = /\b[a-f0-9]{64}\b/giu
+const ATTACHMENT_SCAN_BUDGET_MS = 2000
+
+async function extractAttachmentHashes(dirPath, knownNames, deadline) {
+  const found = new Set()
+  let items
+  try {
+    items = await readdir(dirPath, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { found, ok: true }
+    return { found, ok: false, reason: error?.code ?? 'readdir-err' }
+  }
+  for (const item of items) {
+    if (Date.now() > deadline) return { found, ok: false, reason: 'timeout' }
+    if (!item.isFile()) continue
+    const full = join(dirPath, item.name)
+    try {
+      const st = await lstat(full)
+      if (st.size > 20 * 1024 * 1024) return { found, ok: false, reason: 'file-too-large' }
+      const buf = await readFile(full)
+      const text = buf.toString('latin1')
+      for (const match of text.matchAll(ATTACHMENT_HASH_RE)) {
+        const hash = match[0].toLowerCase()
+        if (knownNames.has(hash)) found.add(hash)
+      }
+    } catch (error) {
+      return { found, ok: false, reason: error?.code ?? 'read-err' }
+    }
+  }
+  return { found, ok: true }
+}
+
+async function cleanupOrphanAttachments(targetSessionDir) {
+  const attDir = attachmentsDir()
+  let attItems
+  try {
+    attItems = await readdir(attDir, { withFileTypes: true })
+  } catch {
+    return { removed: 0, skipped: false }
+  }
+  const byHash = new Map()
+  for (const item of attItems) {
+    if (!item.isFile()) continue
+    const base = item.name.toLowerCase()
+    const match = /^([a-f0-9]{64})(?:\.[^.]+)?$/iu.exec(base)
+    if (!match) continue
+    const hash = match[1]
+    const list = byHash.get(hash) ?? []
+    list.push(join(attDir, item.name))
+    byHash.set(hash, list)
+  }
+  if (byHash.size === 0) return { removed: 0, skipped: false }
+
+  const deadline = Date.now() + ATTACHMENT_SCAN_BUDGET_MS
+  const own = await extractAttachmentHashes(targetSessionDir, byHash, deadline)
+  if (!own.ok || own.found.size === 0) {
+    return { removed: 0, skipped: !own.ok, reason: own.reason }
+  }
+
+  const candidates = new Set(own.found)
+  const normTarget = normalizeForPrefix(resolve(targetSessionDir))
+  const root = sessionsRoot()
+  let projects
+  try {
+    projects = await readdir(root, { withFileTypes: true })
+  } catch (error) {
+    return { removed: 0, skipped: true, reason: error?.code ?? 'sessions-readdir-err' }
+  }
+
+  for (const proj of projects) {
+    if (Date.now() > deadline) return { removed: 0, skipped: true, reason: 'timeout' }
+    if (!proj.isDirectory()) continue
+    const projDir = join(root, proj.name)
+    let sessions
+    try {
+      sessions = await readdir(projDir, { withFileTypes: true })
+    } catch (error) {
+      return { removed: 0, skipped: true, reason: error?.code ?? 'proj-readdir-err' }
+    }
+    for (const sess of sessions) {
+      if (Date.now() > deadline) return { removed: 0, skipped: true, reason: 'timeout' }
+      if (!sess.isDirectory()) continue
+      const sessDir = join(projDir, sess.name)
+      if (normalizeForPrefix(resolve(sessDir)) === normTarget) continue
+      const other = await extractAttachmentHashes(sessDir, candidates, deadline)
+      if (!other.ok) return { removed: 0, skipped: true, reason: other.reason }
+      for (const h of other.found) candidates.delete(h)
+      if (candidates.size === 0) return { removed: 0, skipped: false }
+    }
+  }
+
+  let removed = 0
+  for (const hash of candidates) {
+    for (const filePath of byHash.get(hash) ?? []) {
+      try {
+        await rm(filePath, { force: true })
+        removed += 1
+      } catch {
+        /* best effort on individual attachment */
+      }
+    }
+  }
+  return { removed, skipped: false }
+}
+
+async function cleanupQueryIndex(ctx, id) {
+  for (const key of ['sessionQuery', 'sessionSearch', 'sessionIndex']) {
+    const svc = service(ctx, key)
+    if (!svc) continue
+    try {
+      if (typeof svc.deleteSession === 'function') {
+        await svc.deleteSession(id)
+        return true
+      }
+      if (typeof svc.removeSession === 'function') {
+        await svc.removeSession(id)
+        return true
+      }
+    } catch {
+      /* never fail burn due to optional query index service */
+    }
+  }
+  return false
 }
 
 async function burnOnce(ctx, id, reason) {
@@ -575,7 +862,7 @@ async function burnOnce(ctx, id, reason) {
   }
 
   const cache = projCachePath(id)
-  pendingBurns.set(id, { id, directory, cache, reason, since: Date.now() })
+  pendingBurns.set(id, { id, directory, reason, since: Date.now() })
   await persistRuntimeState()
 
   await archiveQuietly(ctx, id)
@@ -583,17 +870,22 @@ async function burnOnce(ctx, id, reason) {
   // Re-verify the exact entry reference after async waits (guards against concurrent re-enable / burn=off).
   if (entryFor(id) !== entry || entry.burnAfterRead !== true) {
     pendingBurns.delete(id)
+    clearRetryTimer(id)
     await persistRuntimeState()
     await audit(`burn session=${id} reason=${reason} ok=false cancelled=state-changed`)
-    return { ok: false, message: '会话状态已变更，已取消焚毁。' }
+    return { ok: false, cancelled: true, message: '会话状态已变更，已取消焚毁。' }
   }
 
   const removed = []
   const problems = []
+  const attResult = await cleanupOrphanAttachments(directory).catch(() => ({ removed: 0, skipped: true, reason: 'error' }))
+  const spoolPurged = await purgeSessionSpool(id).catch(() => 0)
+  await cleanupQueryIndex(ctx, id).catch(() => false)
+
   try {
     await rm(directory, { recursive: true, force: true, maxRetries: 6, retryDelay: 180 })
     if (await pathStillExists(directory)) {
-      problems.push('会话目录仍被占用，待下次启动重试')
+      problems.push('会话目录仍被占用，已安排后台重试')
     } else {
       removed.push('session-dir')
     }
@@ -604,7 +896,7 @@ async function burnOnce(ctx, id, reason) {
   try {
     await rm(cache, { force: true, maxRetries: 6, retryDelay: 180 })
     if (await pathStillExists(cache)) {
-      problems.push('投影缓存仍被占用，待下次启动重试')
+      problems.push('投影缓存仍被占用，已安排后台重试')
     } else {
       removed.push('projcache')
     }
@@ -612,16 +904,22 @@ async function burnOnce(ctx, id, reason) {
     problems.push(`投影缓存删除失败：${String(error?.code ?? error?.message ?? error)}`)
   }
 
+  if (attResult.removed > 0) removed.push(`attachments:${attResult.removed}`)
+  if (spoolPurged > 0) removed.push(`spool:${spoolPurged}`)
+
   const ok = problems.length === 0
   if (ok) {
     pendingBurns.delete(id)
+    clearRetryTimer(id)
     if (registry().map.get(id) === entry) {
       registry().map.delete(id)
     }
     await persistRuntimeState()
+  } else {
+    schedulePendingBurnRetry(ctx, id, 0)
   }
   await audit(
-    `burn session=${id} reason=${reason} ok=${ok} removed=${JSON.stringify(removed)} problems=${JSON.stringify(problems)}`,
+    `burn session=${id} reason=${reason} ok=${ok} removed=${JSON.stringify(removed)} attSkipped=${Boolean(attResult.skipped)} problems=${JSON.stringify(problems)}`,
   )
   return {
     ok,
@@ -722,6 +1020,9 @@ async function enable(ctx, invocation, mode, note) {
     logPath,
   })
   await persistRuntimeState()
+  if (!mode.writeMemory) {
+    await purgeSessionSpool(id).catch(() => 0)
+  }
   installHint(ctx, invocation.agent, mode)
   await audit(`on session=${id} ${JSON.stringify(mode)} logResolved=${Boolean(logPath)}`)
   const lines = [`无痕模式已开启（本会话）：${describeMode(mode)}`]
@@ -736,6 +1037,8 @@ async function enable(ctx, invocation, mode, note) {
       lines.push('警告：磁盘上的 agentmemory 补丁已就位，但当前运行进程尚未加载，请重启 DSH 使上报拦截生效。')
     } else if (!hs.live && (disk === 'unpatched' || disk === 'partial')) {
       lines.push('警告：agentmemory-hooks 补丁未完整就位，上报拦截尚未生效，请运行 scripts/patch-agentmemory.mjs 并重启 DSH。')
+    } else if (hs.live && !hs.complete && disk !== 'patched') {
+      lines.push(`警告：运行中钩子守卫不完整（当前：${hs.active.join(', ') || '无'}），请运行 scripts/patch-agentmemory.mjs 并重启 DSH。`)
     }
   }
   return { kind: 'success', text: lines.join('\n') }
@@ -756,6 +1059,7 @@ async function disable(ctx, invocation, tokens = []) {
   if (entry.burnAfterRead === true) {
     const result = await burn(ctx, id, 'exit')
     if (result.ok) return { kind: 'success', text: `已退出无痕。${result.message}` }
+    if (result.cancelled) return { kind: 'success', text: result.message }
     return {
       kind: 'error',
       text: `已退出无痕，但${result.message}\n本会话仍登记为待焚毁，可用 /incognito burn now 重试。`,
@@ -763,16 +1067,35 @@ async function disable(ctx, invocation, tokens = []) {
   }
   registry().map.delete(id)
   pendingBurns.delete(id)
+  clearRetryTimer(id)
   await persistRuntimeState()
   await audit(`off session=${id} burn=off`)
   return { kind: 'success', text: '已退出无痕，本地记录保持原样。' }
 }
 
-async function status(ctx, invocation) {
+async function status(ctx, invocation, tokens = []) {
   const id = sessionIdOf(invocation)
   const defaults = await readDefaultMode()
   const entry = entryFor(id)
   if (!id) return { kind: 'error', text: '当前没有活动会话。' }
+  const hs = runtimeHookHandshake()
+  const guard = await hookGuardState()
+  if (tokens[0]?.toLowerCase() === 'json') {
+    return {
+      kind: 'success',
+      text: JSON.stringify({
+        active: Boolean(entry),
+        mode: entry ? coerceMode(entry) : null,
+        defaults,
+        hook: {
+          live: hs.live,
+          complete: hs.complete,
+          active: hs.active,
+          disk: guard,
+        },
+      }),
+    }
+  }
   const lines = []
   if (!entry) {
     lines.push(`当前会话：不在无痕模式`)
@@ -783,13 +1106,11 @@ async function status(ctx, invocation) {
     lines.push(`日志路径：${live((await logPathOf(ctx, id)) ?? entry.logPath)}`)
   }
   lines.push(`本机默认：${describeMode(defaults)}`)
-  const hs = runtimeHookHandshake()
-  const guard = await hookGuardState()
   lines.push(
-    hs.live && guard === 'patched'
-      ? '上报拦截：已就位（运行中钩子已握手，5/5 守卫齐全）'
+    hs.complete
+      ? `上报拦截：已就位（运行中钩子已握手，${REQUIRED_GUARDS.length}/${REQUIRED_GUARDS.length} 守卫已激活）`
       : hs.live
-        ? '上报拦截：已就位（运行中钩子已握手）'
+        ? `上报拦截：运行中钩子已握手（已激活：${hs.active.join(', ') || '尚无事件触发'}）`
         : guard === 'patched'
           ? '上报拦截：磁盘已打补丁，但当前运行进程未握手（请重启 DSH 或确认同一进程加载）'
           : guard === 'partial'
@@ -805,23 +1126,27 @@ async function status(ctx, invocation) {
 
 async function defaultCommand(invocation, tokens) {
   if (tokens.length === 0) {
-    const current = await readDefaultMode()
+    const current = await readConfig()
     return {
       kind: 'success',
       text: [
         `已保存的默认组合：${describeMode(current)}`,
+        `新会话自动开启：${current.autoEnableNewSessions ? '开' : '关'}`,
         `配置文件：${configPath()}`,
-        '用 /incognito default inject=on write=off burn=on 修改。',
+        '用 /incognito default inject=on write=off burn=on auto=off 修改。',
       ].join('\n'),
     }
   }
-  const { mode, errors } = parseModeTokens(tokens, await readDefaultMode())
+  const { mode, errors } = parseModeTokens(tokens, await readConfig())
   if (errors.length) return { kind: 'error', text: errors.join('\n') }
-  const { mode: saved, persisted } = await writeDefaultMode(mode)
+  const { mode: saved, config: savedCfg, persisted } = await writeDefaultMode(mode)
   if (!persisted) {
     return { kind: 'error', text: `默认组合写入磁盘失败（${configPath()}），请检查目录权限。` }
   }
-  return { kind: 'success', text: `默认组合已保存：${describeMode(saved)}` }
+  return {
+    kind: 'success',
+    text: `默认组合已保存：${describeMode(saved)}（新会话自动开启=${savedCfg.autoEnableNewSessions ? '开' : '关'}）`,
+  }
 }
 
 async function burnCommand(ctx, invocation, tokens) {
@@ -949,7 +1274,7 @@ async function handle(ctx, invocation) {
     case 'status':
     case 'state':
     case '状态':
-      return status(ctx, invocation)
+      return status(ctx, invocation, rest)
     case 'default':
     case '默认':
       return defaultCommand(invocation, rest)
@@ -974,7 +1299,9 @@ async function handle(ctx, invocation) {
 
 export function apply(ctx) {
   registry()
-  hydrateRuntimeState(ctx).catch(() => {})
+  const ready = hydrateRuntimeState(ctx).catch(() => {})
+
+  ctx.effect(() => () => clearAllRetryTimers(), 'incognito retry timers')
 
   ctx.effect(
     () =>
@@ -987,18 +1314,33 @@ export function apply(ctx) {
     'incognito command',
   )
 
+  // Auto-enable incognito on newly created sessions when `autoEnableNewSessions` is on.
+  ctx.on('session/created', async session => {
+    await ready
+    const id = session?.id
+    if (!id || registry().autoEnable !== true || entryFor(id)) return
+    const mode = coerceMode(registry().defaultMode)
+    registry().map.set(id, {
+      ...mode,
+      since: Date.now(),
+    })
+    await persistRuntimeState()
+  }, { global: true })
+
   // Hard layer: refuse the memory tools the active switches disable (bare or MCP-prefixed).
-  ctx.on('tools/pre-execute', (exec, next) => {
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    await ready
     const id = exec?.agent?.session?.id
     const entry = entryFor(id)
     if (!entry) return next()
-    const reason = isMemoryToolDenied(entry, exec.name)
+    const reason = isMemoryToolDenied(entry, exec.name, exec.input ?? exec.args ?? exec.arguments ?? exec.params)
     if (reason) return { kind: 'deny', reason }
     return next()
   }, { global: true })
 
   // Reinstall the soft hint when a session resumes while still registered.
-  ctx.on('agent/created', payload => {
+  ctx.on('agent/created', async payload => {
+    await ready
     const agent = payload?.agent
     const entry = entryFor(agent?.session?.id)
     if (entry) installHint(ctx, agent, entry)
@@ -1012,17 +1354,24 @@ export function apply(ctx) {
   // Burn on session teardown and on workspace archive (the GUI delete path).
   ctx.on('session/disposed', session => {
     const id = session?.id
-    if (burning.has(id)) return
-    if (entryFor(id)?.burnAfterRead === true) {
+    if (!id || burning.has(id)) return
+    const entry = entryFor(id)
+    if (!entry) return
+    if (entry.burnAfterRead === true) {
       return burn(ctx, id, 'disposed').catch(error =>
         audit(`burn session=${id} reason=disposed ok=false error=${String(error?.message ?? error)}`),
       )
     }
+    // Non-burning sessions are removed from the registry & sessions.json upon dispose.
+    registry().map.delete(id)
+    pendingBurns.delete(id)
+    clearRetryTimer(id)
+    return persistRuntimeState()
   }, { global: true })
 
   ctx.on('workspace/session-archived', request => {
     const id = request?.sessionId
-    if (burning.has(id)) return
+    if (!id || burning.has(id)) return
     if (entryFor(id)?.burnAfterRead === true) {
       return burn(ctx, id, 'archived').catch(error =>
         audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`),

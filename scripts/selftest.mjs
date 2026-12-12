@@ -16,6 +16,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -185,7 +186,7 @@ await check('default 写入并回读配置文件', async () => {
   const saved = await run('default inject=on write=off burn=on', ids.a)
   assert.equal(saved.kind, 'success', saved.text)
   const stored = JSON.parse(await readFile(join(root, 'incognito.config.json'), 'utf8'))
-  assert.deepEqual(stored, { injectMemory: true, writeMemory: false, burnAfterRead: true })
+  assert.deepEqual(stored, { injectMemory: true, writeMemory: false, burnAfterRead: true, autoEnableNewSessions: false })
   const shown = await run('default', ids.a)
   assert.match(shown.text, /记忆带入=开/u)
 })
@@ -230,6 +231,35 @@ await check('MCP 含下划线服务器名与未知 memory_* 工具：失败即�
   assert.equal(d1.kind, 'deny')
   assert.equal(d2.kind, 'deny')
   assert.equal(d3.kind, 'deny')
+})
+
+await check('N1 开关独立：inject=off write=on 放行写工具拦截读工具；inject=on write=off 放行读工具拦截写工具', async () => {
+  await run('on inject=off write=on burn=off', ids.a)
+  const saveBare = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: ids.a } } }, next)
+  const saveMcp = await host.emit('tools/pre-execute', { name: 'mcp__agent_memory__memory_save', agent: { session: { id: ids.a } } }, next)
+  const recallDenied = await host.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: ids.a } } }, next)
+  assert.equal(saveBare.kind, 'enter', 'inject=off write=on 误拦了 memory_save')
+  assert.equal(saveMcp.kind, 'enter', 'inject=off write=on 误拦了 mcp__agent_memory__memory_save')
+  assert.equal(recallDenied.kind, 'deny', 'inject=off write=on 未拦截 memory_recall')
+
+  await run('on inject=on write=off burn=off', ids.a)
+  const recallAllowed = await host.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: ids.a } } }, next)
+  const saveDenied = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: ids.a } } }, next)
+  assert.equal(recallAllowed.kind, 'enter', 'inject=on write=off 误拦了 memory_recall')
+  assert.equal(saveDenied.kind, 'deny', 'inject=on write=off 未拦截 memory_save')
+
+  await run('on inject=off write=off burn=off', ids.a)
+})
+
+await check('Batch3-1 Shell/网络工具直连 3111 或 agentmemory CLI 被拦截，正常命令放行', async () => {
+  const dCurl = await host.emit('tools/pre-execute', { name: 'bash', input: { command: 'curl http://127.0.0.1:3111/observe' }, agent: { session: { id: ids.a } } }, next)
+  const dCli = await host.emit('tools/pre-execute', { name: 'powershell', input: { command: 'agentmemory status' }, agent: { session: { id: ids.a } } }, next)
+  const dFetch = await host.emit('tools/pre-execute', { name: 'web_fetch', input: { url: 'http://localhost:3111/context' }, agent: { session: { id: ids.a } } }, next)
+  const dNormal = await host.emit('tools/pre-execute', { name: 'bash', input: { command: 'git status' }, agent: { session: { id: ids.a } } }, next)
+  assert.equal(dCurl.kind, 'deny')
+  assert.equal(dCli.kind, 'deny')
+  assert.equal(dFetch.kind, 'deny')
+  assert.equal(dNormal.kind, 'enter')
 })
 
 await check('MCP 前缀工具名：写入关闭时拒绝 mcp__agentmemory__memory_save 与 memory_consolidate', async () => {
@@ -279,19 +309,45 @@ await check('阅后即焚关闭时退出不删除任何文件', async () => {
   assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), '关闭焚毁却删除了目录')
 })
 
-await check('/incognito off burn=off 覆盖宿主 burn=on，不删除文件', async () => {
+await check('N3 /incognito off burn=off 覆盖宿主 burn=on，不带参数时遵循宿主 burn 值', async () => {
   await run('on inject=off write=off burn=on', ids.b)
-  const result = await run('off burn=off', ids.b)
-  assert.equal(result.kind, 'success', result.text)
+  const resOverride = await run('off burn=off', ids.b)
+  assert.equal(resOverride.kind, 'success', resOverride.text)
   assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), 'off burn=off 却删除了目录')
   assert.equal(registry(ids.b), undefined, '登记项未清除')
+
+  await run('on inject=off write=off burn=off', ids.b)
+  const resKeep = await run('off', ids.b)
+  assert.equal(resKeep.kind, 'success', resKeep.text)
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), '宿主 burn=off 时裸 off 删除了目录')
 })
 
-await check('登记表持久化到 sessions.json', async () => {
+await check('N5 sessions.json 不含 cwd 与日志路径，且 burn=off 会话 dispose 后条目清除', async () => {
   await run('on inject=on write=off burn=off', ids.b)
-  const persisted = JSON.parse(await readFile(join(root, 'dsh-incognito', 'sessions.json'), 'utf8'))
+  const rawJson = await readFile(join(root, 'dsh-incognito', 'sessions.json'), 'utf8')
+  const persisted = JSON.parse(rawJson)
   assert.equal(persisted.sessions[ids.b]?.injectMemory, true)
   assert.equal(persisted.sessions[ids.b]?.writeMemory, false)
+  assert.equal(rawJson.includes('"cwd"'), false, 'sessions.json 不应包含 cwd 字段')
+  assert.equal(rawJson.includes('"logPath"'), false, 'sessions.json 不应包含 logPath 字段')
+  assert.equal(rawJson.includes('session.v4.jsonl.zstd'), false, 'sessions.json 不应包含日志路径')
+
+  await host.emit('session/disposed', { id: ids.b })
+  await sleep(60)
+  assert.equal(registry(ids.b), undefined, 'burn=off 会话 dispose 后登记表未清除')
+  const afterDispose = JSON.parse(await readFile(join(root, 'dsh-incognito', 'sessions.json'), 'utf8'))
+  assert.equal(afterDispose.sessions[ids.b], undefined, 'burn=off 会话 dispose 后 sessions.json 未清除')
+})
+
+await check('status json 返回结构化状态对象', async () => {
+  await run('on inject=on write=off burn=off', ids.b)
+  const res = await run('status json', ids.b)
+  assert.equal(res.kind, 'success', res.text)
+  const data = JSON.parse(res.text)
+  assert.equal(data.active, true)
+  assert.deepEqual(data.mode, { injectMemory: true, writeMemory: false, burnAfterRead: false })
+  assert.equal(typeof data.defaults?.burnAfterRead, 'boolean')
+  assert.equal(typeof data.hook?.live, 'boolean')
   await run('off burn=off', ids.b)
 })
 
@@ -375,6 +431,152 @@ await check('status 能识别未打补丁的集成', async () => {
 const projectLeft = existsSync(join(root, 'sessions', PROJECT))
 await check('项目目录本身保留', () => {
   assert.ok(projectLeft, '项目目录被删除了')
+})
+
+await check('N2 旧版 5 处补丁文件可增量补上 handshake 握手且输出非无需改动', async () => {
+  const simFile = join(root, 'sim-old-patched-dsh.mjs')
+  const oldPatched = [
+    'export function apply(ctx) {',
+    '\t// [dsh-incognito] Shared per-session switch state, written by the dsh-incognito bundle.',
+    '\tconst incognitoOf = (id) => undefined;',
+    '\tasync function post(path, body, signal) {',
+    '\t\treturn { status: 200, body: {} };',
+    '\t}',
+    '\tfunction sessionState(session) {',
+    '\t\tconst current = {};',
+    '\t\t\t// [dsh-incognito] A memory-write-off session never registers on the daemon.',
+    '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {});',
+    '\t}',
+    '\tfunction observe(session, state, event, hookType, data) {',
+    '\t\t// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write.',
+    '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+    '\t}',
+    '\tfunction finish(id, state) {',
+    '\t\t// [dsh-incognito] A memory-write-off session never reports its end.',
+    '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+    '\t}',
+    '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {',
+    '\t\t// [dsh-incognito] Memory-in-off sessions receive no saved-memory context.',
+    '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
+    '\t\tconst decision = await next();',
+    '\t\treturn decision;',
+    '\t});',
+    '}',
+    '',
+  ].join('\n')
+  await writeFile(simFile, oldPatched, 'utf8')
+  const out = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--file', simFile], {
+    encoding: 'utf8',
+  })
+  assert.equal(out.includes('无需改动'), false, `旧补丁不应输出无需改动，实际：${out}`)
+  const upgraded = await readFile(simFile, 'utf8')
+  assert.match(upgraded, /\/\/ \[dsh-incognito\] Runtime handshake/u)
+  assert.match(upgraded, /globalThis\.__DSH_INCOGNITO_HOOK__/u)
+})
+
+await check('N4 篡改 sessions.json 的 pendingBurns.cache 不会误删任意文件', async () => {
+  const sentinel = join(root, 'must-not-be-deleted.txt')
+  await writeFile(sentinel, 'precious data', 'utf8')
+  const tamperedId = 'sess-tampered-1'
+  const tamperedDir = join(root, 'sessions', PROJECT, tamperedId)
+  await mkdir(tamperedDir, { recursive: true })
+  await writeFile(
+    join(root, 'dsh-incognito', 'sessions.json'),
+    JSON.stringify({
+      version: 1,
+      sessions: {},
+      pendingBurns: {
+        [tamperedId]: {
+          id: tamperedId,
+          directory: tamperedDir,
+          cache: sentinel,
+          reason: 'tampered',
+          since: Date.now(),
+        },
+        'sess-mismatch-key': {
+          id: 'different-id',
+          directory: tamperedDir,
+          cache: sentinel,
+          reason: 'tampered-id',
+          since: Date.now(),
+        },
+      },
+    }),
+    'utf8',
+  )
+  const host2 = makeContext(services)
+  plugin.apply(host2.ctx)
+  await sleep(150)
+  assert.ok(existsSync(sentinel), '篡改 pendingBurns.cache 导致任意文件被误删！')
+  await host2.disposeAll()
+})
+
+await check('Batch3-2 autoEnableNewSessions 自动登记新会话，且开启 write=off 清理 spool 待发项', async () => {
+  await run('default auto=on', ids.fresh)
+  const cfg = JSON.parse(await readFile(join(root, 'incognito.config.json'), 'utf8'))
+  assert.equal(cfg.autoEnableNewSessions, true)
+  assert.equal(globalThis.__DSH_INCOGNITO__.autoEnable, true)
+
+  const autoId = 'sess-auto-new-1'
+  await host.emit('session/created', { id: autoId })
+  assert.ok(registry(autoId), 'autoEnableNewSessions 未自动登记新会话')
+
+  const spoolPath = join(root, 'spool')
+  await mkdir(spoolPath, { recursive: true })
+  const spoolFile = join(spoolPath, 'target.jsonl')
+  await writeFile(
+    spoolFile,
+    [
+      JSON.stringify({ eventId: 'e1', body: { sessionId: autoId, text: 'secret' } }),
+      JSON.stringify({ eventId: 'e2', body: { sessionId: 'other-sess', text: 'keep' } }),
+    ].join('\n') + '\n',
+    'utf8',
+  )
+  await run('on inject=off write=off burn=off', autoId)
+  const afterSpool = await readFile(spoolFile, 'utf8')
+  assert.equal(afterSpool.includes(autoId), false, 'spool 中无痕会话待发项未被清理')
+  assert.equal(afterSpool.includes('other-sess'), true, 'spool 中其他会话待发项被误删')
+
+  await run('off burn=off', autoId)
+  await run('default auto=off', ids.fresh)
+})
+
+await check('Batch3-3 焚毁按引用计数清理孤立附件（保留共享附件）并调用索引清理服务', async () => {
+  const soloHash = 'a'.repeat(64)
+  const sharedHash = 'b'.repeat(64)
+  const attDir = join(root, 'cache', 'attachments')
+  await mkdir(attDir, { recursive: true })
+  const soloFile = join(attDir, `${soloHash}.png`)
+  const sharedFile = join(attDir, `${sharedHash}.png`)
+  await writeFile(soloFile, 'solo-bytes')
+  await writeFile(sharedFile, 'shared-bytes')
+
+  const burnId = 'sess-att-burn'
+  const keepId = 'sess-att-keep'
+  const burnDir = join(root, 'sessions', PROJECT, burnId)
+  const keepDir = join(root, 'sessions', PROJECT, keepId)
+  await mkdir(burnDir, { recursive: true })
+  await mkdir(keepDir, { recursive: true })
+  await writeFile(join(burnDir, 'session.v4.jsonl'), `{"att":"${soloHash}"}\n{"att":"${sharedHash}"}\n`)
+  await writeFile(join(keepDir, 'session.v4.jsonl'), `{"att":"${sharedHash}"}\n`)
+  logPaths.set(burnId, join(burnDir, 'session.v4.jsonl'))
+
+  const deletedIndexIds = []
+  services.sessionQuery = {
+    async deleteSession(id) {
+      deletedIndexIds.push(id)
+    },
+  }
+  try {
+    await run('on inject=off write=off burn=on', burnId)
+    const res = await run('off', burnId)
+    assert.equal(res.kind, 'success', res.text)
+    assert.equal(existsSync(soloFile), false, '仅本会话引用的孤立附件未被删除')
+    assert.equal(existsSync(sharedFile), true, '跨会话共享的附件被误删')
+    assert.deepEqual(deletedIndexIds, [burnId], '未调用可选 sessionQuery.deleteSession')
+  } finally {
+    delete services.sessionQuery
+  }
 })
 
 await host.disposeAll()
@@ -479,6 +681,15 @@ if (hookPath && existsSync(hookPath)) {
   await check('带入关闭：不取记忆上下文也不注入', () => {
     assert.equal(count('/context'), 0, '仍请求了 /context')
     assert.equal(silentDecision.messages.length, 1, '仍注入了记忆消息')
+  })
+
+  await check('Phase B 运行时握手 globalThis.__DSH_INCOGNITO_HOOK__ 存在且 4 条守卫齐全', () => {
+    const hs = globalThis.__DSH_INCOGNITO_HOOK__
+    assert.ok(hs && typeof hs === 'object', 'globalThis.__DSH_INCOGNITO_HOOK__ 不存在')
+    const active = hs.active instanceof Set ? hs.active : new Set(hs.active ?? [])
+    for (const guard of ['observe', 'session-start', 'session-end', 'pre-step']) {
+      assert.ok(active.has(guard), `运行时握手缺少守卫：${guard}`)
+    }
   })
 
   await memory.disposeAll()
