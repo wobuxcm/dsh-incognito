@@ -21,12 +21,33 @@ import { homedir } from 'node:os'
 const MARK = '[dsh-incognito]'
 
 const TARGETS = [
-  join(homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
-  join(homedir(), '.npm-global', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  process.env.AGENTMEMORY_HOOK?.trim(),
   ...(process.env.APPDATA?.trim()
     ? [join(process.env.APPDATA.trim(), 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')]
     : []),
-]
+  ...(process.env.PNPM_HOME?.trim()
+    ? [join(process.env.PNPM_HOME.trim(), 'global', '5', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')]
+    : []),
+  ...(process.env.NVM_SYMLINK?.trim()
+    ? [join(process.env.NVM_SYMLINK.trim(), 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')]
+    : []),
+  ...(process.env.NVM_BIN?.trim()
+    ? [join(process.env.NVM_BIN.trim(), '..', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')]
+    : []),
+  ...(process.env.npm_config_prefix?.trim()
+    ? [
+        join(process.env.npm_config_prefix.trim(), 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+        join(process.env.npm_config_prefix.trim(), 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+      ]
+    : []),
+  join(homedir(), '.npm-global', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  join(homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  '/usr/local/lib/node_modules/@agentmemory/agentmemory/dist/integrations/dsh.mjs',
+  '/opt/homebrew/lib/node_modules/@agentmemory/agentmemory/dist/integrations/dsh.mjs',
+].filter(Boolean)
+
+const LEGACY_INLINE_AUTO_LINE =
+  '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }\n'
 
 const PATCHES = [
   {
@@ -79,8 +100,21 @@ const PATCHES = [
     replace: [
       `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
       '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
-      '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }',
       '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'session-created',
+    marker: `\t// ${MARK} Auto-enable only on genuinely new session creation`,
+    find: '\tctx.on("session/created", sessionState);\n',
+    replace: [
+      `\t// ${MARK} Auto-enable only on genuinely new session creation (never on resumed session events).`,
+      '\tctx.on("session/created", (session) => {',
+      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-created");',
+      '\t\ttry { globalThis.__DSH_INCOGNITO__?.maybeAutoEnable?.(session); } catch {}',
+      '\t\treturn sessionState(session);',
+      '\t});',
       '',
     ].join('\n'),
   },
@@ -108,6 +142,17 @@ const PATCHES = [
       '',
     ].join('\n'),
   },
+  {
+    id: 'spool-drain',
+    marker: `\t\t// ${MARK} Never drain spooled records belonging to write-off or burned sessions`,
+    find: '\t\tdraining = drainSpool(url, (item) => deliver({\n',
+    replace: [
+      `\t\t// ${MARK} Never drain spooled records belonging to write-off or burned sessions.`,
+      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("spool-drain");',
+      '\t\tdraining = drainSpool(url, (item) => (incognitoOf(item?.body?.sessionId ?? item?.sessionId)?.writeMemory === false || globalThis.__DSH_INCOGNITO__?.burned?.has(item?.body?.sessionId ?? item?.sessionId)) ? "rejected" : deliver({',
+      '',
+    ].join('\n'),
+  },
 ]
 
 function parseArgs(argv) {
@@ -130,6 +175,18 @@ async function firstExisting() {
     } catch {
       /* try the next location */
     }
+  }
+  // Fallback: query `npm root -g` when static candidates did not match.
+  try {
+    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+    const npmRoot = execFileSync(npmCmd, ['root', '-g'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    if (npmRoot) {
+      const candidate = join(npmRoot, '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+      await stat(candidate)
+      return resolve(candidate)
+    }
+  } catch {
+    /* ignore */
   }
   return undefined
 }
@@ -177,7 +234,8 @@ async function main() {
   const raw = await readFile(file, 'utf8')
   const crlf = raw.includes('\r\n')
   const text = crlf ? raw.replaceAll('\r\n', '\n') : raw
-  const guarded = patch => text.includes(patch.marker)
+  const hasLegacyAuto = text.includes(LEGACY_INLINE_AUTO_LINE)
+  const guarded = patch => text.includes(patch.marker) && !(patch.id === 'session-start' && hasLegacyAuto)
 
   if (options.mode === 'check') {
     console.log(`目标：${file}`)
@@ -185,8 +243,12 @@ async function main() {
     for (const patch of PATCHES) {
       const ok = guarded(patch)
       if (ok) done += 1
-      const detail = ok ? '守卫已就位' : (locate(text, patch) >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
-      console.log(`  ${ok ? '✔' : '✘'} ${patch.id.padEnd(14)} ${detail}`)
+      const detail = ok
+        ? '守卫已就位'
+        : patch.id === 'session-start' && hasLegacyAuto
+          ? '需升级（移除 sessionState 内旧版 autoEnable）'
+          : (locate(text, patch) >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
+      console.log(`  ${ok ? '✔' : '✘'} ${patch.id.padEnd(16)} ${detail}`)
     }
     console.log(done === PATCHES.length ? '结论：守卫齐全。' : `结论：${done}/${PATCHES.length} 处守卫在位。`)
     return
@@ -199,9 +261,13 @@ async function main() {
 
   let next = text
   let applied = 0
+  if (next.includes(LEGACY_INLINE_AUTO_LINE)) {
+    next = next.replaceAll(LEGACY_INLINE_AUTO_LINE, '')
+    applied += 1
+  }
   const missing = []
   for (const patch of PATCHES) {
-    if (guarded(patch)) continue
+    if (next.includes(patch.marker)) continue
     const at = locate(next, patch)
     if (at < 0) {
       missing.push(`${patch.id}:anchor-missing`)

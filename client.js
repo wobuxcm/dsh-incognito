@@ -81,6 +81,7 @@ window.__ModuleLoader__.load({
           mode: coerceModeObj(data.mode),
           defaults: coerceModeObj(data.defaults),
           hook: data.hook && typeof data.hook === 'object' ? data.hook : null,
+          warning: data.warning && typeof data.warning === 'object' && typeof data.warning.message === 'string' ? data.warning : null,
         }
       } catch {
         return null
@@ -131,6 +132,20 @@ window.__ModuleLoader__.load({
   border-radius: 50%;
   background: #6366F1;
   box-shadow: 0 0 6px rgba(99, 102, 241, 0.75);
+}
+.dsh-incog-dot.warn {
+  background: #EF4444;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.8);
+}
+.dsh-incog-warn {
+  margin-bottom: 10px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.12);
+  color: #FCA5A5;
+  font-size: 11px;
+  line-height: 1.4;
 }
 .dsh-incog-pop {
   position: fixed;
@@ -367,6 +382,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState(false)
       const [confirmBurn, setConfirmBurn] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
+      const [hostWarning, setHostWarning] = React.useState(null)
       const wrapRef = React.useRef(null)
       const popRef = React.useRef(null)
       const executeRef = React.useRef(execute)
@@ -382,6 +398,9 @@ window.__ModuleLoader__.load({
             hostDefaults = { ...parsed.defaults }
           }
           const isCurrent = forSessionId === sessionIdRef.current
+          if (isCurrent) {
+            setHostWarning(parsed.warning || null)
+          }
           if (parsed.active === true && parsed.mode) {
             const cached = getSessionState(forSessionId)
             const nextMode = !forceMode && cached.active && cached.dirty ? cached.mode : { ...parsed.mode }
@@ -588,9 +607,15 @@ window.__ModuleLoader__.load({
         })
       }
 
-      const executeDisable = (burnOffOnly, snapshot) => {
-        // Never pass burn=on from the client; only pass burn=off when the user explicitly turned burn off.
-        const cmd = burnOffOnly ? '/incognito off burn=off' : '/incognito off'
+      const executeDisable = (disableMode, snapshot) => {
+        // Never pass burn=on from the client; send `burn=off` when user turned burn off,
+        // `confirm` only after explicit two-click confirmation, or bare `off` when host confirmed burn=off.
+        const cmd =
+          disableMode === 'burn-off'
+            ? '/incognito off burn=off'
+            : disableMode === 'confirm'
+              ? '/incognito off confirm'
+              : '/incognito off'
         runCmd(cmd, (value, { targetSessionId, stillCurrent }) => {
           setSessionState(targetSessionId, { active: false, mode: snapshot, dirty: false })
           if (stillCurrent) {
@@ -605,12 +630,12 @@ window.__ModuleLoader__.load({
         const snapshot = { ...mode }
         if (!snapshot.burnAfterRead) {
           setConfirmBurn(false)
-          executeDisable(true, snapshot)
+          executeDisable('burn-off', snapshot)
           return
         }
         if (confirmBurn) {
           setConfirmBurn(false)
-          executeDisable(false, snapshot)
+          executeDisable('confirm', snapshot)
           return
         }
         // First click when UI burnAfterRead is true: query host's real burn state before deciding to confirm.
@@ -629,15 +654,15 @@ window.__ModuleLoader__.load({
           return
         }
         if (hostStatus && hostStatus.mode && hostStatus.mode.burnAfterRead === false) {
-          executeDisable(false, { ...snapshot, burnAfterRead: false })
+          executeDisable('plain', { ...snapshot, burnAfterRead: false })
           return
         }
         setConfirmBurn(true)
         setNotice({
           err: true,
           text: hostStatus
-            ? '宿主已开启阅后即焚：再次点击将退出无痕并永久删除本会话本地记录。'
-            : '无法确认宿主阅后即焚状态（按会删除处理）：再次点击将退出无痕。',
+            ? '宿主已开启阅后即焚：再次点击将退出无痕并永久删除整场会话本地记录（含开启无痕前的全部历史）。'
+            : '无法确认宿主阅后即焚状态（按会删除处理）：再次点击将退出无痕并确认删除。',
         })
       }
 
@@ -719,6 +744,9 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'dsh-incog-title' }, h(IncognitoIcon, { size: 15 }), '无痕模式'),
                 h('span', { className: `dsh-incog-badge${active ? ' on' : ''}` }, active ? '本会话已开启' : '未开启'),
               ),
+              hostWarning
+                ? h('div', { className: 'dsh-incog-warn', role: 'alert' }, hostWarning.message)
+                : null,
               h(
                 'div',
                 { className: 'dsh-incog-rows' },
@@ -775,14 +803,22 @@ window.__ModuleLoader__.load({
           {
             type: 'button',
             className: `dsh-incog-btn${active ? ' active' : ''}`,
-            title: active ? '无痕模式已开启（点击配置或退出）' : '无痕模式',
+            title: hostWarning
+              ? `无痕模式告警：${hostWarning.message}`
+              : active
+                ? '无痕模式已开启（点击配置或退出）'
+                : '无痕模式',
             'aria-label': '无痕模式',
             'aria-expanded': open,
             onClick: () => setOpen(v => !v),
           },
           h(IncognitoIcon, { size: 15 }),
           active ? h('span', null, '无痕中') : null,
-          active ? h('span', { className: 'dsh-incog-dot' }) : null,
+          hostWarning
+            ? h('span', { className: 'dsh-incog-dot warn' })
+            : active
+              ? h('span', { className: 'dsh-incog-dot' })
+              : null,
         ),
         renderedPopover,
       )

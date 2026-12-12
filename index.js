@@ -13,9 +13,11 @@
  * @module dsh-incognito
  */
 
-import { appendFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { appendFile, copyFile, lstat, mkdir, readdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import { homedir } from 'node:os'
+import * as zlib from 'node:zlib'
 
 export const name = 'incognito'
 
@@ -102,7 +104,9 @@ const USAGE = [
   '  /incognito on              按已保存的默认组合开启',
   '  /incognito on inject=on write=off burn=on   临时指定',
   '  /incognito status          查看当前会话的无痕状态',
-  '  /incognito off             退出无痕（阅后即焚开启时立即焚毁）',
+  '  /incognito off             退出无痕（阅后即焚开启时需确认）',
+  '  /incognito off confirm     确认退出无痕并永久删除整场会话（含开启前历史）',
+  '  /incognito off burn=off    仅退出无痕并保留本会话本地记录',
   '  /incognito burn            把本会话标记为结束时焚毁',
   '  /incognito burn now        立即焚毁本会话的本地记录',
   '  /incognito default         查看已保存的默认组合',
@@ -162,6 +166,7 @@ function withAccessors(state) {
   }
   state.delete ??= id => state.map.delete(id)
   state.is ??= id => state.map.has(id)
+  if (!(state.burned instanceof Set)) state.burned = new Set()
   return state
 }
 
@@ -192,6 +197,14 @@ function coerceConfig(raw) {
   }
 }
 
+function readConfigSync() {
+  try {
+    return coerceConfig(JSON.parse(readFileSync(configPath(), 'utf8')))
+  } catch {
+    return coerceConfig(null)
+  }
+}
+
 async function readConfig() {
   try {
     return coerceConfig(JSON.parse(await readFile(configPath(), 'utf8')))
@@ -210,10 +223,29 @@ function syncRegistryConfig(cfg) {
   reg.defaultMode = coerceMode(cfg)
 }
 
+let processBootTime = Date.now()
+let hydrateWarning = null
+
+function formatHydrateWarning(warn = hydrateWarning) {
+  if (!warn) return ''
+  const backupNote = warn.backupPath ? `（损坏文件已备份至 ${warn.backupPath}）` : ''
+  return `警告：启动加载 sessions.json 失败（${warn.error}），此前保存的无痕会话状态可能已丢失${backupNote}。请核对并重新开启需要保护的无痕会话。`
+}
+
+function consumeCommandHydrateWarning() {
+  if (!hydrateWarning || hydrateWarning.shownInCommand) return ''
+  hydrateWarning.shownInCommand = true
+  return formatHydrateWarning(hydrateWarning)
+}
+
 const pendingBurns = new Map()
 const retryTimers = new Map()
+const pendingSpoolPurges = new Map()
+const spoolRetryTimers = new Map()
 const MAX_BURN_RETRIES = 6
 const BASE_BURN_RETRY_MS = 30_000
+const MAX_SPOOL_RETRIES = 6
+const BASE_SPOOL_RETRY_MS = 1_500
 let stateWriteChain = Promise.resolve()
 
 function clearRetryTimer(id) {
@@ -224,9 +256,19 @@ function clearRetryTimer(id) {
   }
 }
 
+function clearSpoolRetryTimer(id) {
+  const timer = spoolRetryTimers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    spoolRetryTimers.delete(id)
+  }
+}
+
 function clearAllRetryTimers() {
   for (const timer of retryTimers.values()) clearTimeout(timer)
   retryTimers.clear()
+  for (const timer of spoolRetryTimers.values()) clearTimeout(timer)
+  spoolRetryTimers.clear()
 }
 
 function schedulePendingBurnRetry(ctx, id, attempt = 0) {
@@ -241,6 +283,35 @@ function schedulePendingBurnRetry(ctx, id, attempt = 0) {
   }, delay)
   if (typeof timer.unref === 'function') timer.unref()
   retryTimers.set(id, timer)
+}
+
+function scheduleSpoolPurgeRetry(id, attempt = 0) {
+  if (!id || attempt >= MAX_SPOOL_RETRIES || !pendingSpoolPurges.has(id)) return
+  clearSpoolRetryTimer(id)
+  const delay = BASE_SPOOL_RETRY_MS * (2 ** attempt)
+  const timer = setTimeout(() => {
+    spoolRetryTimers.delete(id)
+    if (!pendingSpoolPurges.has(id)) return
+    retryPendingSpoolPurge(id, attempt + 1).catch(() => {})
+  }, delay)
+  if (typeof timer.unref === 'function') timer.unref()
+  spoolRetryTimers.set(id, timer)
+}
+
+async function retryPendingSpoolPurge(id, attempt = 0) {
+  if (!id || !pendingSpoolPurges.has(id)) return
+  const result = await purgeSessionSpool(id, { scheduleOnLock: false }).catch(() => ({ purged: 0, skippedLocked: 1 }))
+  if (result.skippedLocked === 0) {
+    pendingSpoolPurges.delete(id)
+    clearSpoolRetryTimer(id)
+    await persistRuntimeState()
+    await audit(`spool-purge-retry session=${id} attempt=${attempt} ok=true purged=${result.purged}`)
+  } else if (attempt < MAX_SPOOL_RETRIES) {
+    scheduleSpoolPurgeRetry(id, attempt)
+    await audit(`spool-purge-retry session=${id} attempt=${attempt} ok=false skippedLocked=${result.skippedLocked}`)
+  } else {
+    await audit(`spool-purge-retry session=${id} attempt=${attempt} ok=false exhausted=true skippedLocked=${result.skippedLocked}`)
+  }
 }
 
 async function atomicWriteJson(target, payload) {
@@ -261,12 +332,14 @@ function serializeRegistryState() {
   const sessions = {}
   for (const [id, entry] of registry().map.entries()) {
     if (!entry || typeof entry !== 'object') continue
-    sessions[id] = {
+    const serialized = {
       injectMemory: Boolean(entry.injectMemory),
       writeMemory: Boolean(entry.writeMemory),
       burnAfterRead: Boolean(entry.burnAfterRead),
       since: typeof entry.since === 'number' ? entry.since : Date.now(),
     }
+    if (typeof entry.archivedAt === 'number') serialized.archivedAt = entry.archivedAt
+    sessions[id] = serialized
   }
   const pending = {}
   for (const [id, record] of pendingBurns.entries()) {
@@ -278,7 +351,11 @@ function serializeRegistryState() {
       since: record.since,
     }
   }
-  return { version: 1, sessions, pendingBurns: pending }
+  const spoolPending = {}
+  for (const [id, since] of pendingSpoolPurges.entries()) {
+    spoolPending[id] = typeof since === 'number' ? since : Date.now()
+  }
+  return { version: 1, sessions, pendingBurns: pending, pendingSpoolPurges: spoolPending }
 }
 
 function persistRuntimeState() {
@@ -289,7 +366,33 @@ function persistRuntimeState() {
   return stateWriteChain
 }
 
+async function recordCorruptSessionsState(ctx, errorText) {
+  const src = sessionsStatePath()
+  const backup = `${src}.corrupt.${Date.now()}`
+  let backupPath = null
+  try {
+    await copyFile(src, backup)
+    backupPath = backup
+  } catch {
+    /* best-effort backup */
+  }
+  hydrateWarning = {
+    code: 'sessions-corrupt',
+    error: errorText,
+    backupPath,
+    at: Date.now(),
+    shownInCommand: false,
+  }
+  try {
+    ctx?.logger?.warn?.(formatHydrateWarning(hydrateWarning))
+  } catch {
+    /* ignore */
+  }
+  await audit(`hydrate sessions.json ok=false error=${errorText} backup=${Boolean(backupPath)}`)
+}
+
 async function hydrateRuntimeState(ctx) {
+  hydrateWarning = null
   const cfg = await readConfig()
   syncRegistryConfig(cfg)
 
@@ -298,27 +401,50 @@ async function hydrateRuntimeState(ctx) {
     parsed = JSON.parse(await readFile(sessionsStatePath(), 'utf8'))
   } catch (error) {
     if (error?.code !== 'ENOENT') {
-      await audit(`hydrate sessions.json ok=false error=${String(error?.code ?? error?.message ?? error)}`)
+      await recordCorruptSessionsState(ctx, String(error?.code ?? error?.message ?? error))
     }
     return
   }
-  if (!parsed || typeof parsed !== 'object') return
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    await recordCorruptSessionsState(ctx, 'invalid-root-structure')
+    return
+  }
   const map = registry().map
-  if (parsed.sessions && typeof parsed.sessions === 'object') {
+  const startupBurnIds = []
+  if (parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions)) {
     for (const [id, raw] of Object.entries(parsed.sessions)) {
       if (!raw || typeof raw !== 'object' || map.has(id)) continue
-      map.set(id, {
+      const restored = {
         ...coerceMode(raw),
         since: typeof raw.since === 'number' ? raw.since : Date.now(),
-      })
+      }
+      if (typeof raw.archivedAt === 'number') restored.archivedAt = raw.archivedAt
+      map.set(id, restored)
+      if (restored.burnAfterRead === true) startupBurnIds.push(id)
     }
   }
-  if (parsed.pendingBurns && typeof parsed.pendingBurns === 'object') {
+  if (parsed.pendingSpoolPurges && typeof parsed.pendingSpoolPurges === 'object' && !Array.isArray(parsed.pendingSpoolPurges)) {
+    for (const [id, since] of Object.entries(parsed.pendingSpoolPurges)) {
+      if (!id) continue
+      pendingSpoolPurges.set(id, typeof since === 'number' ? since : Date.now())
+      registry().burned.add(id)
+      await retryPendingSpoolPurge(id, 0).catch(() => {})
+    }
+  }
+  if (parsed.pendingBurns && typeof parsed.pendingBurns === 'object' && !Array.isArray(parsed.pendingBurns)) {
     for (const [id, record] of Object.entries(parsed.pendingBurns)) {
       if (!record || typeof record !== 'object') continue
       pendingBurns.set(id, record)
       await retryPendingBurn(ctx, id, record, 0).catch(() => {})
     }
+  }
+  for (const id of startupBurnIds) {
+    if (pendingBurns.has(id)) continue
+    const live = entryFor(id)
+    if (!live || live.burnAfterRead !== true) continue
+    await reapStartupBurn(ctx, id, live).catch(error =>
+      audit(`burn-startup-reap session=${id} ok=false error=${String(error?.message ?? error)}`),
+    )
   }
 }
 
@@ -435,15 +561,19 @@ async function logPathOf(ctx, id) {  const persistence = service(ctx, 'sessionPe
   }
 }
 
-/** All 6 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
+/** All 8 marker lines inserted by `scripts/patch-agentmemory.mjs`. */
 const HOOK_MARKERS = [
   '// [dsh-incognito] Shared per-session switch state',
   '// [dsh-incognito] Runtime handshake',
   '// [dsh-incognito] Memory-write-off sessions report nothing',
   '// [dsh-incognito] A memory-write-off session never registers',
+  '// [dsh-incognito] Auto-enable only on genuinely new session creation',
   '// [dsh-incognito] A memory-write-off session never reports its end',
   '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context',
+  '// [dsh-incognito] Never drain spooled records belonging to write-off or burned sessions',
 ]
+/** Legacy buggy inline autoEnable snippet inside sessionState() that must be upgraded out. */
+const LEGACY_INLINE_AUTO_ENABLE = 'globalThis.__DSH_INCOGNITO__?.autoEnable === true'
 
 const REQUIRED_GUARDS = ['observe', 'session-start', 'session-end', 'pre-step']
 const HOOK_HANDSHAKE_KEY = '__DSH_INCOGNITO_HOOK__'
@@ -470,6 +600,7 @@ function runtimeHookHandshake() {
 }
 
 const HOOK_CANDIDATES = [
+  () => process.env.AGENTMEMORY_HOOK?.trim() || '',
   () => {
     const appData = process.env.APPDATA?.trim()
     return appData
@@ -488,13 +619,32 @@ const HOOK_CANDIDATES = [
       ? join(nvmSym, 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
       : ''
   },
+  () => {
+    const nvmBin = process.env.NVM_BIN?.trim()
+    return nvmBin
+      ? join(nvmBin, '..', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+      : ''
+  },
+  () => {
+    const prefix = process.env.npm_config_prefix?.trim()
+    return prefix
+      ? join(prefix, 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+      : ''
+  },
+  () => {
+    const prefix = process.env.npm_config_prefix?.trim()
+    return prefix
+      ? join(prefix, 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+      : ''
+  },
   () => join(homedir(), '.npm-global', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
   () => join(homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
   () => '/usr/local/lib/node_modules/@agentmemory/agentmemory/dist/integrations/dsh.mjs',
+  () => '/opt/homebrew/lib/node_modules/@agentmemory/agentmemory/dist/integrations/dsh.mjs',
 ]
 
 /**
- * Whether the AgentMemory integration carries all 5 guard markers on disk.
+ * Whether the AgentMemory integration carries all guard markers on disk.
  * @returns {'patched'|'partial'|'unpatched'|'absent'}
  */
 async function hookGuardState() {
@@ -509,8 +659,9 @@ async function hookGuardState() {
     try {
       const text = await readFile(path, 'utf8')
       const hits = HOOK_MARKERS.filter(marker => text.includes(marker)).length
-      if (hits === HOOK_MARKERS.length) return 'patched'
-      if (hits > 0) return 'partial'
+      const hasLegacyAuto = text.includes(LEGACY_INLINE_AUTO_ENABLE)
+      if (hits === HOOK_MARKERS.length && !hasLegacyAuto) return 'patched'
+      if (hits > 0 || hasLegacyAuto) return 'partial'
       return 'unpatched'
     } catch {
       /* try the next location */
@@ -681,8 +832,55 @@ async function retryPendingBurn(ctx, id, record, attempt = 0) {
   await audit(`burn-retry session=${id} reason=${record.reason ?? 'startup'} attempt=${attempt} ok=${ok} problems=${JSON.stringify(problems)}`)
 }
 
-async function purgeSessionSpool(id) {
-  if (!id) return 0
+async function findSessionDirOnDisk(id) {
+  if (typeof id !== 'string' || !SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) return undefined
+  const root = sessionsRoot()
+  let projects
+  try {
+    projects = await readdir(root, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  for (const proj of projects) {
+    if (!proj.isDirectory()) continue
+    const candidate = join(root, proj.name, id)
+    try {
+      const st = await lstat(candidate)
+      if (st.isDirectory() && !st.isSymbolicLink()) {
+        const problem = await sessionDirProblem(candidate, id)
+        if (!problem) return candidate
+      }
+    } catch {
+      /* not in this project */
+    }
+  }
+  return undefined
+}
+
+function findSessionDirOnDiskSync(id) {
+  if (typeof id !== 'string' || !SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) return undefined
+  const root = sessionsRoot()
+  let projects
+  try {
+    projects = readdirSync(root, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  for (const proj of projects) {
+    if (!proj.isDirectory()) continue
+    const candidate = join(root, proj.name, id)
+    try {
+      if (statSync(candidate).isDirectory()) return candidate
+    } catch {
+      /* not in this project */
+    }
+  }
+  return undefined
+}
+
+async function purgeSessionSpool(id, options = {}) {
+  const scheduleOnLock = options.scheduleOnLock !== false
+  if (!id) return { purged: 0, skippedLocked: 0 }
   let dir
   try {
     dir = globalThis[HOOK_HANDSHAKE_KEY]?.spoolDir?.()
@@ -690,20 +888,30 @@ async function purgeSessionSpool(id) {
     /* ignore */
   }
   if (!dir) dir = process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR?.trim()
-  if (!dir) return 0
+  if (!dir) return { purged: 0, skippedLocked: 0 }
   let entries
   try {
     entries = await readdir(dir, { withFileTypes: true })
   } catch {
-    return 0
+    return { purged: 0, skippedLocked: 0 }
   }
   let purged = 0
+  let skippedLocked = 0
   for (const item of entries) {
     if (!item.isFile() || !item.name.endsWith('.jsonl')) continue
     const filePath = join(dir, item.name)
     const stem = item.name.slice(0, -'.jsonl'.length)
     // Avoid racing with dsh.mjs concurrent append/drain if spool lock files are active.
-    if ((await pathStillExists(join(dir, `${stem}.lock`))) || (await pathStillExists(join(dir, `${stem}.drain.lock`)))) {
+    const locked = (await pathStillExists(join(dir, `${stem}.lock`))) || (await pathStillExists(join(dir, `${stem}.drain.lock`)))
+    if (locked) {
+      let maybeContains = true
+      try {
+        const snapshot = await readFile(filePath, 'utf8')
+        maybeContains = snapshot.includes(id)
+      } catch {
+        maybeContains = true
+      }
+      if (maybeContains) skippedLocked += 1
       continue
     }
     try {
@@ -733,19 +941,113 @@ async function purgeSessionSpool(id) {
           purged += droppedHere
         } catch {
           await unlink(tmp).catch(() => {})
+          skippedLocked += 1
         }
       }
     } catch {
       /* spool file may have been drained/removed concurrently */
     }
   }
-  return purged
+  if (skippedLocked > 0 && scheduleOnLock) {
+    registry().burned.add(id)
+    pendingSpoolPurges.set(id, Date.now())
+    await persistRuntimeState()
+    scheduleSpoolPurgeRetry(id, 0)
+  }
+  return { purged, skippedLocked }
 }
 
 const ATTACHMENT_HASH_RE = /\b[a-f0-9]{64}\b/giu
-const COMPRESSED_EXT_RE = /\.(?:zst|zstd|gz|gzip|br|xz|bz2|zip|7z|lz4)$/iu
-const ATTACHMENT_SCAN_BUDGET_MS = 2000
+const ZSTD_EXT_RE = /\.(?:zst|zstd)$/iu
+const GZIP_EXT_RE = /\.(?:gz|gzip)$/iu
+const OTHER_COMPRESSED_EXT_RE = /\.(?:br|xz|bz2|zip|7z|lz4)$/iu
+const ATTACHMENT_SCAN_BUDGET_MS = 5000
 const ATTACHMENT_SCAN_MAX_DEPTH = 4
+const MAX_PLAIN_FILE_BYTES = 20 * 1024 * 1024
+const MAX_ZSTD_FRAME_OUT_BYTES = 16 * 1024 * 1024
+const MAX_ZSTD_TOTAL_OUT_BYTES = 64 * 1024 * 1024
+const ZSTD_MAGIC = 0xfd2fb528
+const ZSTD_SKIP_MIN = 0x184d2a50
+const ZSTD_SKIP_MAX = 0x184d2a5f
+
+/**
+ * Compute the exact byte end of one RFC 8878 Zstandard (or skippable) frame.
+ * Returns -1 if truncated, malformed, or not a valid zstd frame.
+ */
+function nextZstdFrameEnd(buf, offset) {
+  if (offset + 4 > buf.length) return -1
+  const magic = buf.readUInt32LE(offset)
+  if (magic >= ZSTD_SKIP_MIN && magic <= ZSTD_SKIP_MAX) {
+    if (offset + 8 > buf.length) return -1
+    const size = buf.readUInt32LE(offset + 4)
+    const end = offset + 8 + size
+    return end <= buf.length ? end : -1
+  }
+  if (magic !== ZSTD_MAGIC) return -1
+  let pos = offset + 4
+  if (pos >= buf.length) return -1
+  const fhd = buf[pos++]
+  const fcsFlag = (fhd >> 6) & 3
+  const singleSeg = (fhd >> 5) & 1
+  const checksum = (fhd >> 2) & 1
+  const dictFlag = fhd & 3
+  if (!singleSeg) pos += 1
+  pos += [0, 1, 2, 4][dictFlag]
+  pos += fcsFlag === 0 ? (singleSeg ? 1 : 0) : [0, 2, 4, 8][fcsFlag]
+  if (pos > buf.length) return -1
+  while (true) {
+    if (pos + 3 > buf.length) return -1
+    const bh = buf[pos] | (buf[pos + 1] << 8) | (buf[pos + 2] << 16)
+    pos += 3
+    const last = bh & 1
+    const blockType = (bh >> 1) & 3
+    const blockSize = bh >> 3
+    if (blockType === 3) return -1
+    pos += blockType === 1 ? 1 : blockSize
+    if (pos > buf.length) return -1
+    if (last) break
+  }
+  if (checksum) pos += 4
+  return pos <= buf.length ? pos : -1
+}
+
+function scanTextForHashes(text, knownNames, found) {
+  for (const match of text.matchAll(ATTACHMENT_HASH_RE)) {
+    const hash = match[0].toLowerCase()
+    if (knownNames.has(hash)) found.add(hash)
+  }
+}
+
+function extractZstdHashes(buf, knownNames, deadline) {
+  const found = new Set()
+  if (buf.length === 0) return { found, ok: true }
+  if (typeof zlib.zstdDecompressSync !== 'function') {
+    return { found, ok: false, reason: 'zstd-unsupported' }
+  }
+  let offset = 0
+  let totalDecompressed = 0
+  while (offset < buf.length) {
+    if (Date.now() > deadline) return { found, ok: false, reason: 'timeout' }
+    const end = nextZstdFrameEnd(buf, offset)
+    if (end <= offset) return { found, ok: false, reason: 'zstd-corrupt' }
+    const magic = buf.readUInt32LE(offset)
+    if (magic === ZSTD_MAGIC) {
+      let out
+      try {
+        out = zlib.zstdDecompressSync(buf.subarray(offset, end), { maxOutputLength: MAX_ZSTD_FRAME_OUT_BYTES })
+      } catch {
+        return { found, ok: false, reason: 'zstd-decompress-failed' }
+      }
+      totalDecompressed += out.length
+      if (totalDecompressed > MAX_ZSTD_TOTAL_OUT_BYTES) {
+        return { found, ok: false, reason: 'decompressed-too-large' }
+      }
+      scanTextForHashes(out.toString('latin1'), knownNames, found)
+    }
+    offset = end
+  }
+  return { found, ok: true }
+}
 
 async function extractAttachmentHashes(dirPath, knownNames, deadline, depth = 0) {
   const found = new Set()
@@ -767,17 +1069,27 @@ async function extractAttachmentHashes(dirPath, knownNames, deadline, depth = 0)
       continue
     }
     if (!item.isFile()) continue
-    if (COMPRESSED_EXT_RE.test(item.name)) {
+    if (OTHER_COMPRESSED_EXT_RE.test(item.name)) {
       return { found, ok: false, reason: 'compressed-log' }
     }
     try {
       const st = await lstat(full)
-      if (st.size > 20 * 1024 * 1024) return { found, ok: false, reason: 'file-too-large' }
+      if (st.size > MAX_PLAIN_FILE_BYTES) return { found, ok: false, reason: 'file-too-large' }
       const buf = await readFile(full)
-      const text = buf.toString('latin1')
-      for (const match of text.matchAll(ATTACHMENT_HASH_RE)) {
-        const hash = match[0].toLowerCase()
-        if (knownNames.has(hash)) found.add(hash)
+      if (ZSTD_EXT_RE.test(item.name)) {
+        const z = extractZstdHashes(buf, knownNames, deadline)
+        if (!z.ok) return { found, ok: false, reason: z.reason }
+        for (const h of z.found) found.add(h)
+      } else if (GZIP_EXT_RE.test(item.name)) {
+        let out
+        try {
+          out = zlib.gunzipSync(buf, { maxOutputLength: MAX_ZSTD_TOTAL_OUT_BYTES })
+        } catch {
+          return { found, ok: false, reason: 'gzip-decompress-failed' }
+        }
+        scanTextForHashes(out.toString('latin1'), knownNames, found)
+      } else {
+        scanTextForHashes(buf.toString('latin1'), knownNames, found)
       }
     } catch (error) {
       return { found, ok: false, reason: error?.code ?? 'read-err' }
@@ -786,31 +1098,42 @@ async function extractAttachmentHashes(dirPath, knownNames, deadline, depth = 0)
   return { found, ok: true }
 }
 
-async function cleanupOrphanAttachments(targetSessionDir) {
-  const attDir = attachmentsDir()
-  let attItems
+async function collectAttachmentFiles(dirPath, byHash, depth = 0) {
+  if (depth > ATTACHMENT_SCAN_MAX_DEPTH) return
+  let items
   try {
-    attItems = await readdir(attDir, { withFileTypes: true })
+    items = await readdir(dirPath, { withFileTypes: true })
   } catch {
-    return { removed: 0, skipped: false }
+    return
   }
-  const byHash = new Map()
-  for (const item of attItems) {
+  for (const item of items) {
+    if (item.isSymbolicLink()) continue
+    const full = join(dirPath, item.name)
+    if (item.isDirectory()) {
+      await collectAttachmentFiles(full, byHash, depth + 1)
+      continue
+    }
     if (!item.isFile()) continue
     const base = item.name.toLowerCase()
     const match = /^([a-f0-9]{64})(?:\.[^.]+)?$/iu.exec(base)
     if (!match) continue
     const hash = match[1]
     const list = byHash.get(hash) ?? []
-    list.push(join(attDir, item.name))
+    list.push(full)
     byHash.set(hash, list)
   }
-  if (byHash.size === 0) return { removed: 0, skipped: false }
+}
+
+async function cleanupOrphanAttachments(targetSessionDir) {
+  const attDir = attachmentsDir()
+  const byHash = new Map()
+  await collectAttachmentFiles(attDir, byHash, 0)
+  if (byHash.size === 0) return { removed: 0, failed: 0, skipped: false }
 
   const deadline = Date.now() + ATTACHMENT_SCAN_BUDGET_MS
   const own = await extractAttachmentHashes(targetSessionDir, byHash, deadline)
   if (!own.ok || own.found.size === 0) {
-    return { removed: 0, skipped: !own.ok, reason: own.reason }
+    return { removed: 0, failed: 0, skipped: !own.ok, reason: own.reason }
   }
 
   const candidates = new Set(own.found)
@@ -820,43 +1143,137 @@ async function cleanupOrphanAttachments(targetSessionDir) {
   try {
     projects = await readdir(root, { withFileTypes: true })
   } catch (error) {
-    return { removed: 0, skipped: true, reason: error?.code ?? 'sessions-readdir-err' }
+    return { removed: 0, failed: 0, skipped: true, reason: error?.code ?? 'sessions-readdir-err' }
   }
 
   for (const proj of projects) {
-    if (Date.now() > deadline) return { removed: 0, skipped: true, reason: 'timeout' }
+    if (Date.now() > deadline) return { removed: 0, failed: 0, skipped: true, reason: 'timeout' }
     if (!proj.isDirectory()) continue
     const projDir = join(root, proj.name)
     let sessions
     try {
       sessions = await readdir(projDir, { withFileTypes: true })
     } catch (error) {
-      return { removed: 0, skipped: true, reason: error?.code ?? 'proj-readdir-err' }
+      return { removed: 0, failed: 0, skipped: true, reason: error?.code ?? 'proj-readdir-err' }
     }
     for (const sess of sessions) {
-      if (Date.now() > deadline) return { removed: 0, skipped: true, reason: 'timeout' }
+      if (Date.now() > deadline) return { removed: 0, failed: 0, skipped: true, reason: 'timeout' }
       if (!sess.isDirectory()) continue
       const sessDir = join(projDir, sess.name)
       if (normalizeForPrefix(resolve(sessDir)) === normTarget) continue
       const other = await extractAttachmentHashes(sessDir, candidates, deadline)
-      if (!other.ok) return { removed: 0, skipped: true, reason: other.reason }
+      if (!other.ok) return { removed: 0, failed: 0, skipped: true, reason: other.reason }
       for (const h of other.found) candidates.delete(h)
-      if (candidates.size === 0) return { removed: 0, skipped: false }
+      if (candidates.size === 0) return { removed: 0, failed: 0, skipped: false }
     }
   }
 
   let removed = 0
+  let failed = 0
   for (const hash of candidates) {
     for (const filePath of byHash.get(hash) ?? []) {
       try {
         await rm(filePath, { force: true })
-        removed += 1
+        if (await pathStillExists(filePath)) failed += 1
+        else removed += 1
       } catch {
-        /* best effort on individual attachment */
+        failed += 1
       }
     }
   }
-  return { removed, skipped: false }
+  return { removed, failed, skipped: false }
+}
+
+const AUTO_ENABLE_FRESH_WINDOW_MS = 15_000
+
+/**
+ * Inspect whether `id` already corresponds to a persisted/historical session on disk.
+ * Fail-safe: returns true whenever an existing directory cannot be proven brand-new.
+ */
+function isLikelyExistingSessionOnDiskSync(id) {
+  const now = Date.now()
+  if (existsSync(projCachePath(id))) return true
+  const dir = findSessionDirOnDiskSync(id)
+  if (!dir) return false
+  try {
+    const dirStat = statSync(dir)
+    if (dirStat.mtimeMs < processBootTime - 5000 || now - dirStat.mtimeMs > AUTO_ENABLE_FRESH_WINDOW_MS) {
+      return true
+    }
+    const items = readdirSync(dir, { withFileTypes: true })
+    for (const item of items) {
+      if (!item.isFile()) continue
+      const full = join(dir, item.name)
+      const st = statSync(full)
+      if (st.mtimeMs < processBootTime - 5000 || now - st.mtimeMs > AUTO_ENABLE_FRESH_WINDOW_MS) {
+        return true
+      }
+      if (ZSTD_EXT_RE.test(item.name)) {
+        if (st.size > 64 * 1024) return true
+        const buf = readFileSync(full)
+        if (buf.length === 0) continue
+        const firstEnd = nextZstdFrameEnd(buf, 0)
+        // Multiple frames means events were already appended -> existing/resumed session.
+        if (firstEnd <= 0 || firstEnd < buf.length) return true
+        if (typeof zlib.zstdDecompressSync !== 'function') return true
+        const firstText = zlib.zstdDecompressSync(buf.subarray(0, firstEnd), { maxOutputLength: 64 * 1024 }).toString('utf8')
+        const lines = firstText.split('\n').map(l => l.trim()).filter(Boolean)
+        if (lines.length > 1) return true
+        if (lines.length === 1) {
+          const header = JSON.parse(lines[0])
+          if (typeof header?.createdAt !== 'number') return true
+          if (header.createdAt < processBootTime - 5000 || now - header.createdAt > AUTO_ENABLE_FRESH_WINDOW_MS) {
+            return true
+          }
+        }
+      } else if (item.name.endsWith('.jsonl')) {
+        if (st.size > 64 * 1024) return true
+        const lines = readFileSync(full, 'utf8').split('\n').map(l => l.trim()).filter(Boolean)
+        if (lines.length > 1) return true
+        if (lines.length === 1) {
+          const header = JSON.parse(lines[0])
+          if (typeof header?.createdAt !== 'number') return true
+          if (header.createdAt < processBootTime - 5000 || now - header.createdAt > AUTO_ENABLE_FRESH_WINDOW_MS) {
+            return true
+          }
+        }
+      }
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Synchronously auto-enable incognito ONLY for genuinely brand-new sessions.
+ * Refuses any resumed/existing session so `auto=on` can never mark an old session for burn.
+ */
+function maybeAutoEnable(session) {
+  const reg = registry()
+  if (reg.autoEnable !== true) return false
+  const id = session?.id
+  if (typeof id !== 'string' || !SAFE_SESSION_ID.test(id) || WIN_RESERVED_NAME.test(id)) return false
+  if (reg.map.has(id)) return false
+  if (session?.isResumed === true || session?.restored === true) return false
+  if (Array.isArray(session?.events) && session.events.length > 0) return false
+  if (typeof session?.sequence === 'number' && session.sequence > 0) return false
+  if (typeof session?.lastSeq === 'number' && session.lastSeq > 0) return false
+  const createdAt = session?.header?.createdAt ?? session?.createdAt
+  if (typeof createdAt === 'number') {
+    const now = Date.now()
+    if (createdAt < processBootTime - 5000 || now - createdAt > AUTO_ENABLE_FRESH_WINDOW_MS) {
+      return false
+    }
+  }
+  if (isLikelyExistingSessionOnDiskSync(id)) return false
+  const mode = coerceMode(reg.defaultMode)
+  reg.map.set(id, {
+    ...mode,
+    since: Date.now(),
+  })
+  persistRuntimeState().catch(() => {})
+  return true
 }
 
 async function cleanupQueryIndex(ctx, id) {
@@ -889,19 +1306,25 @@ async function burnOnce(ctx, id, reason) {
   }
 
   const logPath = (await logPathOf(ctx, id)) ?? entry.logPath
-  if (typeof logPath !== 'string' || !logPath) {
+  let directory
+  if (typeof logPath === 'string' && logPath) {
+    directory = dirname(logPath)
+  } else {
+    directory = await findSessionDirOnDisk(id)
+  }
+  if (!directory) {
     await audit(`burn session=${id} reason=${reason} ok=false problems=["log-path-unresolved"]`)
-    return { ok: false, message: '无法解析该会话的日志路径，未删除任何文件。' }
+    return { ok: false, notFound: true, message: '无法解析该会话的日志路径，未删除任何文件。' }
   }
 
   // Validate before deleting: one refused target means nothing is touched.
-  const directory = dirname(logPath)
   const problem = await sessionDirProblem(directory, id)
   if (problem) {
     await audit(`burn session=${id} reason=${reason} ok=false refused=true problem=${problem}`)
-    return { ok: false, message: `已拒绝删除：${problem}。未删除任何文件。` }
+    return { ok: false, refused: true, message: `已拒绝删除：${problem}。未删除任何文件。` }
   }
 
+  registry().burned.add(id)
   const cache = projCachePath(id)
   pendingBurns.set(id, { id, directory, reason, since: Date.now() })
   await persistRuntimeState()
@@ -919,8 +1342,9 @@ async function burnOnce(ctx, id, reason) {
 
   const removed = []
   const problems = []
-  const attResult = await cleanupOrphanAttachments(directory).catch(() => ({ removed: 0, skipped: true, reason: 'error' }))
-  const spoolPurged = await purgeSessionSpool(id).catch(() => 0)
+  const residuals = []
+  const attResult = await cleanupOrphanAttachments(directory).catch(() => ({ removed: 0, failed: 0, skipped: true, reason: 'error' }))
+  const spoolResult = await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
   await cleanupQueryIndex(ctx, id).catch(() => false)
 
   try {
@@ -946,9 +1370,19 @@ async function burnOnce(ctx, id, reason) {
   }
 
   if (attResult.removed > 0) removed.push(`attachments:${attResult.removed}`)
-  if (spoolPurged > 0) removed.push(`spool:${spoolPurged}`)
+  if (spoolResult.purged > 0) removed.push(`spool:${spoolResult.purged}`)
+  if (attResult.skipped) {
+    residuals.push(`附件缓存未清理（原因：${attResult.reason ?? 'unknown'}）`)
+  }
+  if (attResult.failed > 0) {
+    residuals.push(`有 ${attResult.failed} 个孤立附件删除失败`)
+  }
+  if (spoolResult.skippedLocked > 0) {
+    residuals.push(`有 ${spoolResult.skippedLocked} 个 spool 待发文件因被锁定暂未清理（已安排稍后重试并拦截上报）`)
+  }
 
   const ok = problems.length === 0
+  const partial = ok && residuals.length > 0
   if (ok) {
     pendingBurns.delete(id)
     clearRetryTimer(id)
@@ -960,16 +1394,44 @@ async function burnOnce(ctx, id, reason) {
     schedulePendingBurnRetry(ctx, id, 0)
   }
   await audit(
-    `burn session=${id} reason=${reason} ok=${ok} removed=${JSON.stringify(removed)} attSkipped=${Boolean(attResult.skipped)} problems=${JSON.stringify(problems)}`,
+    `burn session=${id} reason=${reason} ok=${ok} partial=${partial} removed=${JSON.stringify(removed)} residuals=${JSON.stringify(residuals)} problems=${JSON.stringify(problems)}`,
   )
+  let message
+  if (ok && !partial) {
+    message = `已焚毁本会话的本地记录（${removed.length} 项）。`
+  } else if (ok && partial) {
+    message = `已删除本会话目录与缓存（${removed.length} 项），但存在以下残留：${residuals.join('；')}。`
+  } else {
+    const tail = residuals.length > 0 ? `；另有残留：${residuals.join('；')}` : ''
+    message = `焚毁未完成：${problems.join('；')}${tail}`
+  }
   return {
     ok,
+    partial,
     removed,
+    residuals,
     problems,
-    message: ok
-      ? `已焚毁本会话的本地记录（${removed.length} 项）。`
-      : `焚毁未完成：${problems.join('；')}`,
+    message,
   }
+}
+
+/**
+ * Reap a `burn=on` session left behind by an abrupt process exit on the previous run.
+ */
+async function reapStartupBurn(ctx, id, entry) {
+  const result = await burn(ctx, id, 'startup-reap')
+  if (result.notFound) {
+    registry().burned.add(id)
+    const cache = projCachePath(id)
+    await rm(cache, { force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {})
+    await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
+    if (registry().map.get(id) === entry) {
+      registry().map.delete(id)
+      await persistRuntimeState()
+    }
+    await audit(`burn-startup-reap session=${id} ok=true dirMissing=true`)
+  }
+  return result
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,15 +1527,21 @@ async function enable(ctx, invocation, mode, note) {
     clearRetryTimer(id)
   }
   const statePersisted = await persistRuntimeState()
+  let spoolResult = { purged: 0, skippedLocked: 0 }
   if (!mode.writeMemory) {
-    await purgeSessionSpool(id).catch(() => 0)
+    spoolResult = await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
   }
   installHint(ctx, invocation.agent, mode)
   await audit(`on session=${id} ${JSON.stringify(mode)} logResolved=${Boolean(logPath)} persisted=${statePersisted}`)
   const lines = [`无痕模式已开启（本会话）：${describeMode(mode)}`]
   if (note) lines.push(note)
+  const hydrateNote = consumeCommandHydrateWarning()
+  if (hydrateNote) lines.push(hydrateNote)
   if (!statePersisted) {
     lines.push('警告：无痕状态写入 sessions.json 失败，重启 DSH 后状态将丢失。')
+  }
+  if (spoolResult.skippedLocked > 0) {
+    lines.push(`注意：有 ${spoolResult.skippedLocked} 个 spool 待发文件当前被锁定，已安排后台重试清理。`)
   }
   if (!logPath && mode.burnAfterRead) {
     lines.push('注意：当前还解析不到本会话的日志路径，焚毁时会重新解析。')
@@ -1096,21 +1564,56 @@ async function enable(ctx, invocation, mode, note) {
   return { kind: 'success', text: lines.join('\n') }
 }
 
+const CONFIRM_WORDS = new Set(['confirm', '确认', '--confirm'])
+
 async function disable(ctx, invocation, tokens = []) {
   const id = sessionIdOf(invocation)
   if (!id) return { kind: 'error', text: '当前没有活动会话。' }
   const entry = entryFor(id)
   if (!entry) return { kind: 'success', text: '当前会话不在无痕模式，未做改动。' }
-  if (tokens.length > 0) {
-    const { mode, errors } = parseModeTokens(tokens, entry)
+
+  let confirmed = false
+  const modeTokens = []
+  for (const token of tokens) {
+    if (CONFIRM_WORDS.has(String(token).toLowerCase())) {
+      confirmed = true
+    } else {
+      modeTokens.push(token)
+    }
+  }
+
+  let effectiveBurn = entry.burnAfterRead === true
+  if (modeTokens.length > 0) {
+    const { mode, errors } = parseModeTokens(modeTokens, entry)
     if (errors.length) return { kind: 'error', text: errors.join('\n') }
-    entry.burnAfterRead = mode.burnAfterRead
+    effectiveBurn = mode.burnAfterRead === true
+  }
+
+  if (effectiveBurn && !confirmed) {
+    return {
+      kind: 'error',
+      text: [
+        '警告：当前会话已开启阅后即焚，退出无痕将永久删除整个会话目录（包含开启无痕之前的全部历史记录）。',
+        '  - 确认退出并永久删除：/incognito off confirm',
+        '  - 仅退出无痕但保留本地记录：/incognito off burn=off',
+      ].join('\n'),
+    }
+  }
+
+  if (modeTokens.length > 0 && entry.burnAfterRead !== effectiveBurn) {
+    entry.burnAfterRead = effectiveBurn
     await persistRuntimeState()
   }
+
   dropHint(invocation.agent)
-  if (entry.burnAfterRead === true) {
+  if (effectiveBurn) {
     const result = await burn(ctx, id, 'exit')
-    if (result.ok) return { kind: 'success', text: `已退出无痕。${result.message}` }
+    if (result.ok) {
+      return {
+        kind: 'success',
+        text: result.partial ? `已退出无痕，${result.message}` : `已退出无痕。${result.message}`,
+      }
+    }
     if (result.cancelled) return { kind: 'success', text: result.message }
     return {
       kind: 'error',
@@ -1132,6 +1635,14 @@ async function status(ctx, invocation, tokens = []) {
   if (!id) return { kind: 'error', text: '当前没有活动会话。' }
   const hs = runtimeHookHandshake()
   const guard = await hookGuardState()
+  const warningPayload = hydrateWarning
+    ? {
+        code: hydrateWarning.code,
+        error: hydrateWarning.error,
+        backupPath: hydrateWarning.backupPath,
+        message: formatHydrateWarning(hydrateWarning),
+      }
+    : null
   if (tokens[0]?.toLowerCase() === 'json') {
     return {
       kind: 'success',
@@ -1145,10 +1656,14 @@ async function status(ctx, invocation, tokens = []) {
           active: hs.active,
           disk: guard,
         },
+        warning: warningPayload,
       }),
     }
   }
   const lines = []
+  if (warningPayload) {
+    lines.push(warningPayload.message)
+  }
   if (!entry) {
     lines.push(`当前会话：不在无痕模式`)
   } else {
@@ -1350,10 +1865,34 @@ async function handle(ctx, invocation) {
 // ---------------------------------------------------------------------------
 
 export function apply(ctx) {
-  registry()
+  processBootTime = Date.now()
+  const reg = registry()
+  // Prime config & maybeAutoEnable synchronously so `dsh.mjs` can consult them on tick 0.
+  syncRegistryConfig(readConfigSync())
+  reg.maybeAutoEnable = maybeAutoEnable
   const ready = hydrateRuntimeState(ctx).catch(() => {})
 
-  ctx.effect(() => () => clearAllRetryTimers(), 'incognito retry timers')
+  ctx.effect(
+    () => async () => {
+      const burnTargets = []
+      for (const [id, entry] of registry().map.entries()) {
+        if (entry?.burnAfterRead === true && !burning.has(id)) {
+          burnTargets.push(id)
+        }
+      }
+      if (burnTargets.length > 0) {
+        await Promise.allSettled(
+          burnTargets.map(id =>
+            burn(ctx, id, 'shutdown').catch(error =>
+              audit(`burn session=${id} reason=shutdown ok=false error=${String(error?.message ?? error)}`),
+            ),
+          ),
+        )
+      }
+      clearAllRetryTimers()
+    },
+    'incognito shutdown & retry timers',
+  )
 
   ctx.effect(
     () =>
@@ -1366,17 +1905,10 @@ export function apply(ctx) {
     'incognito command',
   )
 
-  // Auto-enable incognito on newly created sessions when `autoEnableNewSessions` is on.
+  // Auto-enable incognito ONLY on genuinely new sessions when `autoEnableNewSessions` is on.
   ctx.on('session/created', async session => {
     await ready
-    const id = session?.id
-    if (!id || registry().autoEnable !== true || entryFor(id)) return
-    const mode = coerceMode(registry().defaultMode)
-    registry().map.set(id, {
-      ...mode,
-      since: Date.now(),
-    })
-    await persistRuntimeState()
+    maybeAutoEnable(session)
   }, { global: true })
 
   // Hard layer: refuse the memory tools the active switches disable (bare or MCP-prefixed).
@@ -1416,7 +1948,7 @@ export function apply(ctx) {
     }
   }, { global: true })
 
-  // On workspace archive (explicit GUI delete/archive), burn if burn=on, else remove entry cleanly.
+  // On workspace archive: burn if burn=on; keep burn=off entries intact so unarchived sessions stay incognito.
   ctx.on('workspace/session-archived', request => {
     const id = request?.sessionId
     if (!id || burning.has(id)) return
@@ -1427,9 +1959,10 @@ export function apply(ctx) {
         audit(`burn session=${id} reason=archived ok=false error=${String(error?.message ?? error)}`),
       )
     }
-    registry().map.delete(id)
-    pendingBurns.delete(id)
-    clearRetryTimer(id)
-    return persistRuntimeState()
+    entry.archivedAt = Date.now()
+    return Promise.all([
+      persistRuntimeState(),
+      audit(`archived session=${id} burn=off preserved=true`),
+    ])
   }, { global: true })
 }

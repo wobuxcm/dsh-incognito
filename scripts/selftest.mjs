@@ -18,10 +18,11 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { zstdCompressSync } from 'node:zlib'
 
 const packageRoot = fileURLToPath(new URL('..', import.meta.url))
 const root = await mkdtemp(join(tmpdir(), 'incognito-selftest-'))
@@ -57,11 +58,11 @@ async function check(name, body) {
 
 const logPaths = new Map()
 
-async function seedSession(id) {
+async function seedSession(id, createdAt = Date.now()) {
   const directory = join(root, 'sessions', PROJECT, id)
   await mkdir(directory, { recursive: true })
   const log = join(directory, 'session.v4.jsonl.zstd')
-  await writeFile(log, '{"fake":true}\n')
+  await writeFile(log, zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'session', version: 4, id, createdAt })}\n`)))
   const cache = join(root, 'storages', 'session_projcache', 'sessions', `${id}.json`)
   await mkdir(dirname(cache), { recursive: true })
   await writeFile(cache, '{}')
@@ -284,16 +285,26 @@ await check('日志路径不属于本会话时拒绝删除', async () => {
   const entry = registry(ids.a)
   logPaths.delete(ids.a)
   globalThis.__DSH_INCOGNITO__.map.set(ids.a, { ...entry, burnAfterRead: true, logPath: logPaths.get(ids.x) })
-  const result = await run('off', ids.a)
+  const result = await run('off confirm', ids.a)
   assert.equal(result.kind, 'error', result.text)
   assert.match(result.text, /已拒绝删除/u)
   assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.x)), '被误指向的会话被删除了')
   assert.ok(existsSync(join(root, 'storages', 'session_projcache', 'sessions', `${ids.a}.json`)), '本会话缓存被提前删除')
 })
 
-await check('焚毁正例：只删除本会话目录与缓存', async () => {
+await check('问题#2 burn=on 时裸 /incognito off 拒绝直接删历史，必须 off confirm 或 off burn=off', async () => {
   logPaths.set(ids.a, join(root, 'sessions', PROJECT, ids.a, 'session.v4.jsonl.zstd'))
-  const result = await run('off', ids.a)
+  const blocked = await run('off', ids.a)
+  assert.equal(blocked.kind, 'error', blocked.text)
+  assert.match(blocked.text, /off confirm/u)
+  assert.match(blocked.text, /off burn=off/u)
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.a)), '未确认却删除了会话目录')
+  assert.ok(registry(ids.a), '未确认却移除了无痕状态')
+})
+
+await check('焚毁正例：off confirm 只删除本会话目录与缓存', async () => {
+  logPaths.set(ids.a, join(root, 'sessions', PROJECT, ids.a, 'session.v4.jsonl.zstd'))
+  const result = await run('off confirm', ids.a)
   assert.equal(result.kind, 'success', result.text)
   assert.equal(existsSync(join(root, 'sessions', PROJECT, ids.a)), false, '会话目录仍在')
   assert.equal(existsSync(join(root, 'storages', 'session_projcache', 'sessions', `${ids.a}.json`)), false, '投影缓存仍在')
@@ -322,7 +333,7 @@ await check('N3 /incognito off burn=off 覆盖宿主 burn=on，不带参数时�
   assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), '宿主 burn=off 时裸 off 删除了目录')
 })
 
-await check('N5 sessions.json 不含 cwd 与日志路径；burn=off 跨 dispose 保留，归档后清除', async () => {
+await check('问题#3 & N5 sessions.json 不含 cwd/日志路径；burn=off 跨 dispose 与归档均保留，取消归档后仍拦截 memory_save', async () => {
   await run('on inject=on write=off burn=off', ids.b)
   const rawJson = await readFile(join(root, 'dsh-incognito', 'sessions.json'), 'utf8')
   const persisted = JSON.parse(rawJson)
@@ -339,12 +350,18 @@ await check('N5 sessions.json 不含 cwd 与日志路径；burn=off 跨 dispose 
   const decisionAfterDispose = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: ids.b } } }, next)
   assert.equal(decisionAfterDispose.kind, 'deny', '续接会话后 write=off 拦截失效')
 
-  // workspace/session-archived explicitly removes the session entry
+  // workspace/session-archived must ALSO preserve burn=off so unarchived sessions keep protection
   await host.emit('workspace/session-archived', { sessionId: ids.b })
   await sleep(60)
-  assert.equal(registry(ids.b), undefined, 'burn=off 会话归档后登记表未清除')
+  assert.ok(registry(ids.b), 'burn=off 会话归档后不应解除无痕状态')
+  const decisionAfterArchive = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: ids.b } } }, next)
+  assert.equal(decisionAfterArchive.kind, 'deny', '归档恢复后 memory_save 被放行')
   const afterArchive = JSON.parse(await readFile(join(root, 'dsh-incognito', 'sessions.json'), 'utf8'))
-  assert.equal(afterArchive.sessions[ids.b], undefined, 'burn=off 会话归档后 sessions.json 未清除')
+  assert.ok(afterArchive.sessions[ids.b], 'burn=off 会话归档后 sessions.json 不应丢失')
+
+  // Only explicit /incognito off clears a burn=off session
+  await run('off', ids.b)
+  assert.equal(registry(ids.b), undefined, '显式 off 后登记表未清除')
 })
 
 await check('status json 返回结构化状态对象', async () => {
@@ -396,7 +413,7 @@ await check('非法会话 id（路径穿越、末尾带点、Windows 保留名�
       since: Date.now(),
       logPath: join(root, 'sessions', PROJECT, evilId, 'session.v4.jsonl.zstd'),
     })
-    const result = await run('off', evilId)
+    const result = await run('off confirm', evilId)
     assert.equal(result.kind, 'error', `未拒绝非法 id: ${evilId}`)
     assert.match(result.text, /非法路径字符|保留名|已拒绝删除/u)
     globalThis.__DSH_INCOGNITO__.map.delete(evilId)
@@ -426,13 +443,16 @@ await check('status 能识别未打补丁的集成', async () => {
   const fakeHook = join(fakeHome, 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
   await mkdir(dirname(fakeHook), { recursive: true })
   await writeFile(fakeHook, 'export function apply() {}\n')
-  const saved = process.env.APPDATA
+  const savedAppData = process.env.APPDATA
+  const savedHookEnv = process.env.AGENTMEMORY_HOOK
   process.env.APPDATA = fakeHome
+  delete process.env.AGENTMEMORY_HOOK
   try {
     const result = await run('status', ids.fresh)
     assert.match(result.text, /上报拦截：未就位/u)
   } finally {
-    process.env.APPDATA = saved
+    process.env.APPDATA = savedAppData
+    if (savedHookEnv !== undefined) process.env.AGENTMEMORY_HOOK = savedHookEnv
   }
 })
 
@@ -441,7 +461,7 @@ await check('项目目录本身保留', () => {
   assert.ok(projectLeft, '项目目录被删除了')
 })
 
-await check('N2 旧版 5 处补丁文件可增量补上 handshake 握手且输出非无需改动', async () => {
+await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 8 处守卫且移除旧 autoEnable', async () => {
   const simFile = join(root, 'sim-old-patched-dsh.mjs')
   const oldPatched = [
     'export function apply(ctx) {',
@@ -453,6 +473,7 @@ await check('N2 旧版 5 处补丁文件可增量补上 handshake 握手且输�
     '\tfunction sessionState(session) {',
     '\t\tconst current = {};',
     '\t\t\t// [dsh-incognito] A memory-write-off session never registers on the daemon.',
+    '\t\t\tif (globalThis.__DSH_INCOGNITO__?.autoEnable === true && session?.id && globalThis.__DSH_INCOGNITO__.map instanceof Map && !globalThis.__DSH_INCOGNITO__.map.has(session.id)) { const dm = globalThis.__DSH_INCOGNITO__.defaultMode; globalThis.__DSH_INCOGNITO__.map.set(session.id, { injectMemory: Boolean(dm?.injectMemory), writeMemory: Boolean(dm?.writeMemory), burnAfterRead: dm?.burnAfterRead !== false, since: Date.now() }); }',
     '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {});',
     '\t}',
     '\tfunction observe(session, state, event, hookType, data) {',
@@ -463,12 +484,18 @@ await check('N2 旧版 5 处补丁文件可增量补上 handshake 握手且输�
     '\t\t// [dsh-incognito] A memory-write-off session never reports its end.',
     '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
     '\t}',
+    '\tctx.on("session/created", sessionState);',
     '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {',
     '\t\t// [dsh-incognito] Memory-in-off sessions receive no saved-memory context.',
     '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
     '\t\tconst decision = await next();',
     '\t\treturn decision;',
     '\t});',
+    '\tconst drain = () => {',
+    '\t\tdraining = drainSpool(url, (item) => deliver({',
+    '\t\t\t...item.body,',
+    '\t\t}), {});',
+    '\t};',
     '}',
     '',
   ].join('\n')
@@ -479,7 +506,34 @@ await check('N2 旧版 5 处补丁文件可增量补上 handshake 握手且输�
   assert.equal(out.includes('无需改动'), false, `旧补丁不应输出无需改动，实际：${out}`)
   const upgraded = await readFile(simFile, 'utf8')
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Runtime handshake/u)
-  assert.match(upgraded, /globalThis\.__DSH_INCOGNITO_HOOK__/u)
+  assert.match(upgraded, /\/\/ \[dsh-incognito\] Auto-enable only on genuinely new session creation/u)
+  assert.match(upgraded, /\/\/ \[dsh-incognito\] Never drain spooled records/u)
+  assert.equal(upgraded.includes('globalThis.__DSH_INCOGNITO__?.autoEnable === true'), false, '旧版 sessionState 内联 autoEnable 未清除')
+})
+
+await check('问题#4 patch-agentmemory.mjs 同步发现 PNPM_HOME 与 NVM_SYMLINK 下的 dsh.mjs', async () => {
+  const pnpmDir = join(root, 'fake-pnpm')
+  const pnpmHook = join(pnpmDir, 'global', '5', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+  await mkdir(dirname(pnpmHook), { recursive: true })
+  await writeFile(pnpmHook, 'export function apply() {}\n', 'utf8')
+
+  const nvmDir = join(root, 'fake-nvm')
+  const nvmHook = join(nvmDir, 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+  await mkdir(dirname(nvmHook), { recursive: true })
+  await writeFile(nvmHook, 'export function apply() {}\n', 'utf8')
+
+  const emptyAppData = join(root, 'no-appdata')
+  const outPnpm = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--check'], {
+    encoding: 'utf8',
+    env: { ...process.env, AGENTMEMORY_HOOK: '', APPDATA: emptyAppData, PNPM_HOME: pnpmDir, NVM_SYMLINK: '' },
+  })
+  assert.equal(outPnpm.includes(pnpmHook), true, `未发现 PNPM_HOME 下的 dsh.mjs：${outPnpm}`)
+
+  const outNvm = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--check'], {
+    encoding: 'utf8',
+    env: { ...process.env, AGENTMEMORY_HOOK: '', APPDATA: emptyAppData, PNPM_HOME: '', NVM_SYMLINK: nvmDir },
+  })
+  assert.equal(outNvm.includes(nvmHook), true, `未发现 NVM_SYMLINK 下的 dsh.mjs：${outNvm}`)
 })
 
 await check('N4 篡改 sessions.json 的 pendingBurns.cache 不会误删任意文件', async () => {
@@ -519,15 +573,34 @@ await check('N4 篡改 sessions.json 的 pendingBurns.cache 不会误删任意�
   await host2.disposeAll()
 })
 
-await check('Batch3-2 autoEnableNewSessions 自动登记新会话，且开启 write=off 清理 spool 待发项', async () => {
+await check('问题#7 & Batch3-2 auto=on 仅登记真正新建会话，绝不误标续接旧会话，且开启 write=off 清理 spool', async () => {
   await run('default auto=on', ids.fresh)
   const cfg = JSON.parse(await readFile(join(root, 'incognito.config.json'), 'utf8'))
   assert.equal(cfg.autoEnableNewSessions, true)
   assert.equal(globalThis.__DSH_INCOGNITO__.autoEnable, true)
 
+  // Genuinely brand-new session -> auto-enabled
   const autoId = 'sess-auto-new-1'
-  await host.emit('session/created', { id: autoId })
-  assert.ok(registry(autoId), 'autoEnableNewSessions 未自动登记新会话')
+  await host.emit('session/created', { id: autoId, header: { createdAt: Date.now() } })
+  assert.ok(registry(autoId), 'autoEnableNewSessions 未自动登记真正新建的会话')
+
+  // Old/resumed session cases -> must NEVER be auto-enabled!
+  const oldCreatedId = 'sess-resumed-old-ts'
+  await host.emit('session/created', { id: oldCreatedId, header: { createdAt: Date.now() - 120_000 } })
+  assert.equal(registry(oldCreatedId), undefined, 'auto=on 误把旧 createdAt 会话标记为无痕/焚毁')
+
+  const resumedFlagId = 'sess-resumed-flag'
+  await host.emit('session/created', { id: resumedFlagId, isResumed: true })
+  assert.equal(registry(resumedFlagId), undefined, 'auto=on 误把 isResumed 会话标记为无痕/焚毁')
+
+  const onDiskOldId = 'sess-resumed-on-disk'
+  const onDiskDir = join(root, 'sessions', PROJECT, onDiskOldId)
+  await mkdir(onDiskDir, { recursive: true })
+  const f1 = zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'session', id: onDiskOldId, createdAt: Date.now() })}\n`))
+  const f2 = zstdCompressSync(Buffer.from(`${JSON.stringify({ type: 'user/message', seq: 1 })}\n`))
+  await writeFile(join(onDiskDir, 'session.v4.jsonl.zstd'), Buffer.concat([f1, f2]))
+  await host.emit('session/created', { id: onDiskOldId })
+  assert.equal(registry(onDiskOldId), undefined, 'auto=on 误把磁盘已有历史多帧日志的旧会话标记为无痕/焚毁')
 
   const spoolPath = join(root, 'spool')
   await mkdir(spoolPath, { recursive: true })
@@ -549,32 +622,14 @@ await check('Batch3-2 autoEnableNewSessions 自动登记新会话，且开启 wr
   await run('default auto=off', ids.fresh)
 })
 
-await check('Batch3-3 存在 .zstd 压缩日志时保守跳过附件清理；纯明文会话按子目录递归引用计数清理并调用索引服务', async () => {
+await check('问题#1 多帧真实 .zstd 日志与嵌套 request-images 附件可正确清理；损坏 .zstd 保守跳过并明确报告残留', async () => {
   const soloHash = 'a'.repeat(64)
   const sharedHash = 'b'.repeat(64)
 
-  // Case 1: another session contains a compressed .zstd log -> must conservatively skip attachment deletion
-  const attDir1 = join(root, 'cache', 'attachments')
-  await mkdir(attDir1, { recursive: true })
-  const zstdSolo = join(attDir1, `${soloHash}.png`)
-  await writeFile(zstdSolo, 'must-not-delete-when-zstd-present')
-  const zstdSiblingDir = join(root, 'sessions', PROJECT, 'sess-sibling-zstd')
-  await mkdir(zstdSiblingDir, { recursive: true })
-  await writeFile(join(zstdSiblingDir, 'session.v4.jsonl.zstd'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00]))
-  const zstdBurnId = 'sess-att-zstd-skip'
-  const zstdBurnDir = join(root, 'sessions', PROJECT, zstdBurnId)
-  await mkdir(zstdBurnDir, { recursive: true })
-  await writeFile(join(zstdBurnDir, 'session.v4.jsonl'), `{"att":"${soloHash}"}\n`)
-  logPaths.set(zstdBurnId, join(zstdBurnDir, 'session.v4.jsonl'))
-  await run('on inject=off write=off burn=on', zstdBurnId)
-  const resZstd = await run('off', zstdBurnId)
-  assert.equal(resZstd.kind, 'success', resZstd.text)
-  assert.equal(existsSync(zstdSolo), true, '存在 .zstd 压缩会话时误删了附件')
-
-  // Case 2: isolated plain-text DSH_HOME with subdirectory ref -> solo deleted, subdir-referenced shared kept
-  const plainRoot = await mkdtemp(join(tmpdir(), 'incognito-att-plain-'))
+  // Case 1: real multi-frame .zstd logs + nested DSH request-images/<prefix>/<hash> layout
+  const zstdRoot = await mkdtemp(join(tmpdir(), 'incognito-att-zstd-real-'))
   const savedHome = process.env.DSH_HOME
-  process.env.DSH_HOME = plainRoot
+  process.env.DSH_HOME = zstdRoot
   const deletedIndexIds = []
   services.sessionQuery = {
     async deleteSession(id) {
@@ -582,29 +637,64 @@ await check('Batch3-3 存在 .zstd 压缩日志时保守跳过附件清理；纯
     },
   }
   try {
-    const attDir2 = join(plainRoot, 'cache', 'attachments')
-    await mkdir(attDir2, { recursive: true })
-    const soloFile = join(attDir2, `${soloHash}.png`)
-    const sharedFile = join(attDir2, `${sharedHash}.png`)
-    await writeFile(soloFile, 'solo-bytes')
-    await writeFile(sharedFile, 'shared-bytes')
+    const soloDir = join(zstdRoot, 'cache', 'attachments', 'request-images', 'aa')
+    const sharedDir = join(zstdRoot, 'cache', 'attachments', 'request-images', 'bb')
+    await mkdir(soloDir, { recursive: true })
+    await mkdir(sharedDir, { recursive: true })
+    const soloFile = join(soloDir, soloHash)
+    const sharedFile = join(sharedDir, sharedHash)
+    await writeFile(soloFile, 'solo-img-bytes')
+    await writeFile(sharedFile, 'shared-img-bytes')
 
-    const burnId = 'sess-att-burn'
-    const keepId = 'sess-att-keep'
-    const burnDir = join(plainRoot, 'sessions', PROJECT, burnId)
-    const keepSubDir = join(plainRoot, 'sessions', PROJECT, keepId, 'subdir')
+    const burnId = 'sess-zstd-burn'
+    const keepId = 'sess-zstd-keep'
+    const burnDir = join(zstdRoot, 'sessions', PROJECT, burnId)
+    const keepDir = join(zstdRoot, 'sessions', PROJECT, keepId)
     await mkdir(burnDir, { recursive: true })
-    await mkdir(keepSubDir, { recursive: true })
-    await writeFile(join(burnDir, 'session.v4.jsonl'), `{"att":"${soloHash}"}\n{"att":"${sharedHash}"}\n`)
-    await writeFile(join(keepSubDir, 'nested.jsonl'), `{"att":"${sharedHash}"}\n`)
-    logPaths.set(burnId, join(burnDir, 'session.v4.jsonl'))
+    await mkdir(keepDir, { recursive: true })
+    // Concatenate multiple real zstd frames just like real DSH session.v4.jsonl.zstd
+    const burnLog = Buffer.concat([
+      zstdCompressSync(Buffer.from(`{"type":"session","id":"${burnId}"}\n`)),
+      zstdCompressSync(Buffer.from(`{"img":"${soloHash}"}\n`)),
+      zstdCompressSync(Buffer.from(`{"img":"${sharedHash}"}\n`)),
+    ])
+    const keepLog = Buffer.concat([
+      zstdCompressSync(Buffer.from(`{"type":"session","id":"${keepId}"}\n`)),
+      zstdCompressSync(Buffer.from(`{"img":"${sharedHash}"}\n`)),
+    ])
+    await writeFile(join(burnDir, 'session.v4.jsonl.zstd'), burnLog)
+    await writeFile(join(keepDir, 'session.v4.jsonl.zstd'), keepLog)
+    logPaths.set(burnId, join(burnDir, 'session.v4.jsonl.zstd'))
 
     await run('on inject=off write=off burn=on', burnId)
-    const res = await run('off', burnId)
+    const res = await run('off confirm', burnId)
     assert.equal(res.kind, 'success', res.text)
-    assert.equal(existsSync(soloFile), false, '仅本会话引用的孤立附件未被删除')
-    assert.equal(existsSync(sharedFile), true, '其他会话子目录引用的共享附件被误删')
+    assert.equal(res.text.includes('残留'), false, `完整清理不应报告残留：${res.text}`)
+    assert.equal(existsSync(soloFile), false, '多帧 .zstd + 嵌套 request-images 孤立附件未被删除')
+    assert.equal(existsSync(sharedFile), true, '其他 .zstd 会话引用的共享附件被误删')
     assert.deepEqual(deletedIndexIds, [burnId], '未调用可选 sessionQuery.deleteSession')
+
+    // Case 2: corrupt .zstd log in a sibling session -> conservatively skip AND explicitly report residual!
+    const corruptSoloHash = 'c'.repeat(64)
+    const corruptSoloFile = join(zstdRoot, 'cache', 'attachments', 'request-images', 'cc', corruptSoloHash)
+    await mkdir(dirname(corruptSoloFile), { recursive: true })
+    await writeFile(corruptSoloFile, 'must-survive-corrupt-sibling')
+
+    const corruptSiblingDir = join(zstdRoot, 'sessions', PROJECT, 'sess-corrupt-zstd')
+    await mkdir(corruptSiblingDir, { recursive: true })
+    await writeFile(join(corruptSiblingDir, 'session.v4.jsonl.zstd'), Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0x00]))
+
+    const burnCorruptId = 'sess-burn-with-corrupt-sibling'
+    const burnCorruptDir = join(zstdRoot, 'sessions', PROJECT, burnCorruptId)
+    await mkdir(burnCorruptDir, { recursive: true })
+    await writeFile(join(burnCorruptDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from(`{"img":"${corruptSoloHash}"}\n`)))
+    logPaths.set(burnCorruptId, join(burnCorruptDir, 'session.v4.jsonl.zstd'))
+
+    await run('on inject=off write=off burn=on', burnCorruptId)
+    const resCorrupt = await run('off confirm', burnCorruptId)
+    assert.equal(resCorrupt.kind, 'success', resCorrupt.text)
+    assert.equal(existsSync(corruptSoloFile), true, '遇损坏 .zstd 会话时不应冒险删除附件')
+    assert.match(resCorrupt.text, /残留.*附件缓存未清理/u, `跳过附件清理时未在回复中写明残留：${resCorrupt.text}`)
   } finally {
     process.env.DSH_HOME = savedHome
     delete services.sessionQuery
@@ -643,10 +733,12 @@ await check('严重#2 改 burn=off 后清除 pendingBurns，重启恢复不再�
 
 await check('严重#5 无运行时握手且未找到 dsh.mjs 时，enable(write=off) 仍明确警告', async () => {
   const prevHook = globalThis.__DSH_INCOGNITO_HOOK__
+  const prevHookEnv = process.env.AGENTMEMORY_HOOK
   const prevAppData = process.env.APPDATA
   const prevPnpm = process.env.PNPM_HOME
   const prevNvm = process.env.NVM_SYMLINK
   delete globalThis.__DSH_INCOGNITO_HOOK__
+  delete process.env.AGENTMEMORY_HOOK
   process.env.APPDATA = join(root, 'empty-appdata')
   process.env.PNPM_HOME = join(root, 'empty-pnpm')
   process.env.NVM_SYMLINK = join(root, 'empty-nvm')
@@ -657,6 +749,7 @@ await check('严重#5 无运行时握手且未找到 dsh.mjs 时，enable(write=
     await run('off burn=off', 'sess-warn-check')
   } finally {
     if (prevHook !== undefined) globalThis.__DSH_INCOGNITO_HOOK__ = prevHook
+    if (prevHookEnv !== undefined) process.env.AGENTMEMORY_HOOK = prevHookEnv
     process.env.APPDATA = prevAppData
     if (prevPnpm === undefined) delete process.env.PNPM_HOME
     else process.env.PNPM_HOME = prevPnpm
@@ -676,21 +769,141 @@ await check('中等#1 非无痕会话执行 /incognito burn 不越权关闭记�
   await run('off burn=off', burnOnlyId)
 })
 
-await check('中等#4 spool 存在 .lock 时跳过重写，避免并发丢数据', async () => {
-  const lockId = 'sess-spool-locked'
+await check('问题#1 spool 存在 .lock 时跳过重写并明确报告残留，解锁后自动后台重试清理', async () => {
+  const lockId = 'sess-spool-locked-retry'
+  await seedSession(lockId)
   const spoolPath = join(root, 'spool')
   await mkdir(spoolPath, { recursive: true })
   const lockedFile = join(spoolPath, 'busy.jsonl')
   const lockFile = join(spoolPath, 'busy.lock')
-  await writeFile(lockedFile, `${JSON.stringify({ eventId: 'x', body: { sessionId: lockId } })}\n`, 'utf8')
+  await writeFile(
+    lockedFile,
+    [
+      JSON.stringify({ eventId: 'x1', body: { sessionId: lockId } }),
+      JSON.stringify({ eventId: 'x2', body: { sessionId: 'other-keep' } }),
+    ].join('\n') + '\n',
+    'utf8',
+  )
   await writeFile(lockFile, 'pid', 'utf8')
   try {
-    await run('on inject=off write=off burn=off', lockId)
-    const after = await readFile(lockedFile, 'utf8')
-    assert.equal(after.includes(lockId), true, '有 .lock 时不应强行重写 spool')
-    await run('off burn=off', lockId)
+    await run('on inject=off write=off burn=on', lockId)
+    const burnRes = await run('off confirm', lockId)
+    assert.equal(burnRes.kind, 'success', burnRes.text)
+    assert.match(burnRes.text, /残留.*spool.*稍后重试/u, `spool 被锁时未在回复中写明残留与重试：${burnRes.text}`)
+    const whileLocked = await readFile(lockedFile, 'utf8')
+    assert.equal(whileLocked.includes(lockId), true, '有 .lock 时不应强行重写 spool')
+    assert.equal(globalThis.__DSH_INCOGNITO__.burned.has(lockId), true, '未在 burned 集合登记被锁会话')
+
+    // Unlock spool and wait for the scheduled 1.5s retry to clean it up automatically
+    await rm(lockFile, { force: true })
+    await sleep(1900)
+    const afterUnlock = await readFile(lockedFile, 'utf8')
+    assert.equal(afterUnlock.includes(lockId), false, '解锁后后台重试未清理残留 spool 记录')
+    assert.equal(afterUnlock.includes('other-keep'), true, '重试清理误删了其他会话 spool 记录')
   } finally {
-    await import('node:fs/promises').then(fs => fs.rm(lockFile, { force: true }))
+    await rm(lockFile, { force: true })
+  }
+})
+
+await check('问题#5 burn=on 进程直接退出后重启自动回收磁盘记录；优雅退出时也自动焚毁', async () => {
+  // Part A: abrupt crash recovery on startup (burn=on reaped, burn=off preserved)
+  const crashRoot = await mkdtemp(join(tmpdir(), 'incognito-crash-reap-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = crashRoot
+  const crashBurnId = 'sess-crash-burn-on'
+  const crashKeepId = 'sess-crash-burn-off'
+  const crashBurnDir = join(crashRoot, 'sessions', PROJECT, crashBurnId)
+  const crashKeepDir = join(crashRoot, 'sessions', PROJECT, crashKeepId)
+  const crashBurnCache = join(crashRoot, 'storages', 'session_projcache', 'sessions', `${crashBurnId}.json`)
+  await mkdir(crashBurnDir, { recursive: true })
+  await mkdir(crashKeepDir, { recursive: true })
+  await mkdir(dirname(crashBurnCache), { recursive: true })
+  await writeFile(join(crashBurnDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"secret":1}\n')))
+  await writeFile(join(crashKeepDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"keep":1}\n')))
+  await writeFile(crashBurnCache, '{}')
+  await mkdir(join(crashRoot, 'dsh-incognito'), { recursive: true })
+  await writeFile(
+    join(crashRoot, 'dsh-incognito', 'sessions.json'),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        [crashBurnId]: { injectMemory: false, writeMemory: false, burnAfterRead: true, since: Date.now() - 5000 },
+        [crashKeepId]: { injectMemory: false, writeMemory: false, burnAfterRead: false, since: Date.now() - 5000 },
+      },
+      pendingBurns: {},
+    }),
+    'utf8',
+  )
+  globalThis.__DSH_INCOGNITO__.map.delete(crashBurnId)
+  globalThis.__DSH_INCOGNITO__.map.delete(crashKeepId)
+  try {
+    const hostCrash = makeContext(services)
+    plugin.apply(hostCrash.ctx)
+    await sleep(200)
+    assert.equal(existsSync(crashBurnDir), false, '重启后未自动回收上次异常退出残留的 burn=on 会话目录')
+    assert.equal(existsSync(crashBurnCache), false, '重启后未自动回收上次异常退出残留的 burn=on 缓存')
+    assert.equal(existsSync(crashKeepDir), true, '重启回收误删了 burn=off 会话目录')
+    assert.ok(registry(crashKeepId), '重启后 burn=off 会话状态丢失')
+
+    // Part B: graceful shutdown (ctx.effect dispose) burns active burn=on session
+    const gracefulId = 'sess-graceful-shutdown'
+    const gracefulDir = join(crashRoot, 'sessions', PROJECT, gracefulId)
+    await mkdir(gracefulDir, { recursive: true })
+    await writeFile(join(gracefulDir, 'session.v4.jsonl.zstd'), zstdCompressSync(Buffer.from('{"graceful":1}\n')))
+    globalThis.__DSH_INCOGNITO__.map.set(gracefulId, {
+      injectMemory: false,
+      writeMemory: false,
+      burnAfterRead: true,
+      since: Date.now(),
+    })
+    await hostCrash.disposeAll()
+    assert.equal(existsSync(gracefulDir), false, '进程优雅退出时未焚毁活跃的 burn=on 会话')
+    assert.equal(existsSync(crashKeepDir), true, '优雅退出误删了 burn=off 会话')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(crashKeepId)
+    process.env.DSH_HOME = savedHome
+  }
+})
+
+await check('问题#6 sessions.json 损坏时备份原文件并在 status / status json / 命令回复中向用户显著告警', async () => {
+  const corruptRoot = await mkdtemp(join(tmpdir(), 'incognito-corrupt-state-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = corruptRoot
+  await mkdir(join(corruptRoot, 'dsh-incognito'), { recursive: true })
+  await writeFile(join(corruptRoot, 'dsh-incognito', 'sessions.json'), '{not-valid-json', 'utf8')
+  const warnLogs = []
+  try {
+    const hostCorrupt = makeContext(services)
+    hostCorrupt.ctx.logger.warn = msg => warnLogs.push(String(msg))
+    plugin.apply(hostCorrupt.ctx)
+    await sleep(120)
+    const cmd = hostCorrupt.commands.get('incognito')
+    const runCorrupt = (rawInput, id) =>
+      cmd.handler({
+        commandId: 'test',
+        rawInput,
+        signal: new AbortController().signal,
+        agent: { session: { id, header: { cwd: corruptRoot } }, ctx: hostCorrupt.ctx },
+      })
+
+    const stateFiles = await readdir(join(corruptRoot, 'dsh-incognito'))
+    assert.ok(stateFiles.some(name => name.startsWith('sessions.json.corrupt.')), '未备份损坏的 sessions.json')
+    assert.ok(warnLogs.length > 0, '未通过 ctx.logger.warn 记录损坏告警')
+
+    const statusText = await runCorrupt('status', 'sess-corrupt-check')
+    assert.match(statusText.text, /警告：启动加载 sessions\.json 失败/u, 'status 文本未提示 sessions.json 损坏')
+
+    const statusJson = await runCorrupt('status json', 'sess-corrupt-check')
+    const parsed = JSON.parse(statusJson.text)
+    assert.equal(parsed.warning?.code, 'sessions-corrupt', 'status json 缺少 warning.code')
+    assert.match(parsed.warning?.message ?? '', /sessions\.json/u)
+
+    const onRes = await runCorrupt('on inject=off write=off burn=off', 'sess-corrupt-check')
+    assert.match(onRes.text, /警告：启动加载 sessions\.json 失败/u, '下次命令回复未提醒用户 sessions.json 损坏')
+    await runCorrupt('off burn=off', 'sess-corrupt-check')
+    await hostCorrupt.disposeAll()
+  } finally {
+    process.env.DSH_HOME = savedHome
   }
 })
 
@@ -798,12 +1011,90 @@ if (hookPath && existsSync(hookPath)) {
     assert.equal(silentDecision.messages.length, 1, '仍注入了记忆消息')
   })
 
-  await check('Phase B 运行时握手 globalThis.__DSH_INCOGNITO_HOOK__ 存在且 4 条守卫齐全', () => {
+  await check('Phase B 运行时握手 globalThis.__DSH_INCOGNITO_HOOK__ 存在且核心守卫齐全', () => {
     const hs = globalThis.__DSH_INCOGNITO_HOOK__
     assert.ok(hs && typeof hs === 'object', 'globalThis.__DSH_INCOGNITO_HOOK__ 不存在')
     const active = hs.active instanceof Set ? hs.active : new Set(hs.active ?? [])
-    for (const guard of ['observe', 'session-start', 'session-end', 'pre-step']) {
+    for (const guard of ['observe', 'session-start', 'session-created', 'session-end', 'pre-step', 'spool-drain']) {
       assert.ok(active.has(guard), `运行时握手缺少守卫：${guard}`)
+    }
+  })
+
+  await check('Phase B 问题#7 auto=on 下续接旧会话触发 session/event 与 agent/pre-step 绝不会被误标焚毁；新会话立即阻断 /session/start', async () => {
+    // Re-attach plugin's real maybeAutoEnable via a fresh host context with auto=on
+    const autoHost = makeContext(services)
+    plugin.apply(autoHost.ctx)
+    await sleep(60)
+    const cmd = autoHost.commands.get('incognito')
+    await cmd.handler({
+      commandId: 'test',
+      rawInput: 'default inject=off write=off burn=on auto=on',
+      signal: new AbortController().signal,
+      agent: { session: { id: 'sess-cfg', header: { cwd: root } }, ctx: autoHost.ctx },
+    })
+
+    // 1) Resumed old session (did NOT fire session/created, or fired with old createdAt) receives session/event & agent/pre-step
+    const resumedOld = { id: 'session-resumed-phase-b', header: { cwd: root, createdAt: Date.now() - 3600_000 } }
+    calls.length = 0
+    await memory.emit('session/event', resumedOld, {
+      seq: 5,
+      time: Date.now(),
+      type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'resumed hello' }] },
+    })
+    await step(resumedOld)
+    await sleep(120)
+    assert.equal(registry(resumedOld.id), undefined, 'dsh.mjs 在续接旧会话触发 session/event 时误标为无痕/焚毁！')
+    assert.ok(count('/session/start') >= 1, '正常续接旧会话应正常上报')
+
+    // 2) Brand-new session fires session/created -> synchronously blocked before /session/start
+    const brandNew = { id: 'session-brand-new-phase-b', header: { cwd: root, createdAt: Date.now() } }
+    calls.length = 0
+    await memory.emit('session/created', brandNew)
+    await sleep(120)
+    assert.ok(registry(brandNew.id), 'dsh.mjs 未对真正新建会话执行 autoEnable')
+    assert.equal(count('/session/start'), 0, '新建会话 auto=on 未在 /session/start 前同步阻断')
+
+    // Clean up auto=off before disposing
+    globalThis.__DSH_INCOGNITO__.map.delete(brandNew.id)
+    await cmd.handler({
+      commandId: 'test',
+      rawInput: 'default auto=off',
+      signal: new AbortController().signal,
+      agent: { session: { id: 'sess-cfg', header: { cwd: root } }, ctx: autoHost.ctx },
+    })
+    await autoHost.disposeAll()
+  })
+
+  await check('Phase B 问题#1 spool-drain 守卫阻断已焚毁/write=off 会话的残留 spool 上报', async () => {
+    const spoolTestDir = await mkdtemp(join(tmpdir(), 'incognito-phaseb-spool-'))
+    const prevSpoolFlag = process.env.AGENTMEMORY_CAPTURE_SPOOL
+    const prevSpoolDir = process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR
+    process.env.AGENTMEMORY_CAPTURE_SPOOL = 'true'
+    process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = spoolTestDir
+    try {
+      const burnedId = 'session-burned-spool-guard'
+      const normalId = 'session-normal-spool-guard'
+      globalThis.__DSH_INCOGNITO__.burned.add(burnedId)
+      await writeFile(
+        join(spoolTestDir, 'local-9.jsonl'),
+        [
+          JSON.stringify({ v: 1, eventId: 'ev-burned', spooledAt: new Date().toISOString(), body: { sessionId: burnedId, hookType: 'prompt_submit', data: { prompt: 'top-secret' } } }),
+          JSON.stringify({ v: 1, eventId: 'ev-normal', spooledAt: new Date().toISOString(), body: { sessionId: normalId, hookType: 'prompt_submit', data: { prompt: 'ok' } } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      calls.length = 0
+      const memory2 = makeContext({})
+      hook.apply(memory2.ctx, { url: 'http://127.0.0.1:9' })
+      await sleep(250)
+      await memory2.disposeAll()
+      const uploadedSessions = calls.map(c => c.body?.sessionId).filter(Boolean)
+      assert.equal(uploadedSessions.includes(burnedId), false, 'spool-drain 守卫未能阻断已焚毁会话的 spool 上报！')
+      assert.equal(uploadedSessions.includes(normalId), true, 'spool-drain 守卫误拦了正常会话的 spool 上报')
+    } finally {
+      process.env.AGENTMEMORY_CAPTURE_SPOOL = prevSpoolFlag
+      process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = prevSpoolDir
     }
   })
 
