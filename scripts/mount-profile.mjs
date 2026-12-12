@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 /**
- * Mount (or unmount) this bundle into a DSH profile by hand.
+ * Mount (or unmount) this bundle into a DSH profile directly without requiring
+ * a package manager install.
  *
- * `pnpm install` cannot be used on this machine while the profile's node_modules
- * records a store directory that no longer exists, so this script performs the
- * same end state without the package manager: the package is copied into the
- * profile's node_modules, listed as a dependency, and added to the profile's
- * bundle list so its own cordis.patch.yml supplies the plugin row.
+ * The script copies this package into the profile's `node_modules` (via atomic
+ * staging), registers it in `package.json` dependencies, and adds it to the
+ * profile's bundle list so its `cordis.patch.yml` supplies the plugin row.
  *
  * Usage:
  *   node scripts/mount-profile.mjs            mount (idempotent)
+ *   node scripts/mount-profile.mjs --force    re-sync latest source into profile
  *   node scripts/mount-profile.mjs --status   report current mount state
  *   node scripts/mount-profile.mjs --unmount  revert every change
  */
 
 import { cp, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -24,7 +25,7 @@ const self = resolve(fileURLToPath(new URL('..', import.meta.url)))
 function profileDir() {
   const explicit = process.env.DSH_PROFILE_DIR
   if (explicit && explicit.trim()) return resolve(explicit.trim())
-  const home = process.env.DSH_HOME?.trim() || join(process.env.USERPROFILE ?? '', '.dsh')
+  const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
   const profile = process.env.DSH_PROFILE?.trim() || 'desktop'
   return resolve(join(home, 'profiles', profile))
 }

@@ -1,12 +1,29 @@
 {
   "name": "dsh-incognito",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=20"
   },
-  "description": "Per-session incognito mode: memory in/out switches plus local burn-after-read for DeepSeek Harness.",
+  "description": "Per-session incognito mode: memory in/out switches, visibility isolation, header UI, and local burn-after-read for DeepSeek Harness.",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "incognito",
+    "privacy",
+    "burn-after-read",
+    "agentmemory"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wobuxcm/dsh-incognito.git"
+  },
+  "homepage": "https://github.com/wobuxcm/dsh-incognito#readme",
+  "bugs": {
+    "url": "https://github.com/wobuxcm/dsh-incognito/issues"
+  },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -21,6 +38,7 @@
     "docs",
     "icon.svg",
     "scripts",
+    "LICENSE",
     "README.md"
   ],
   "dsh": {
