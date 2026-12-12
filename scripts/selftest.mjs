@@ -1091,6 +1091,121 @@ await check('问题#6 sessions.json 损坏时备份原文件并在 status / stat
   }
 })
 
+await check('收口#1 sessions.json.lock 被存活进程持有超时时失败即关闭，不强行覆盖磁盘文件', async () => {
+  const lockRoot = await mkdtemp(join(tmpdir(), 'incognito-lock-failclosed-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = lockRoot
+  const stateDir = join(lockRoot, 'dsh-incognito')
+  const stateFile = join(stateDir, 'sessions.json')
+  const lockFile = `${stateFile}.lock`
+  await mkdir(stateDir, { recursive: true })
+  const originalContent = JSON.stringify({ version: 1, sessions: { 'sess-keep-intact': { injectMemory: false, writeMemory: false, burnAfterRead: false, since: Date.now() } }, pendingBurns: {} })
+  await writeFile(stateFile, originalContent, 'utf8')
+  const lockHolder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore' })
+  await writeFile(lockFile, `${lockHolder.pid}:holder-boot:${Date.now()}\n`, 'utf8')
+  try {
+    const hostLock = makeContext(services)
+    plugin.apply(hostLock.ctx)
+    await sleep(80)
+    const cmdLock = hostLock.commands.get('incognito')
+    const res = await cmdLock.handler({
+      commandId: 'test',
+      rawInput: 'on inject=off write=off burn=off',
+      signal: new AbortController().signal,
+      agent: { session: { id: 'sess-blocked-by-lock', header: { cwd: lockRoot } }, ctx: hostLock.ctx },
+    })
+    assert.match(res.text, /写入 sessions\.json 失败/u, `拿锁超时应明确提示写入失败：${res.text}`)
+    const onDisk = await readFile(stateFile, 'utf8')
+    assert.equal(onDisk, originalContent, '拿锁超时却强行覆盖了 sessions.json！')
+    await hostLock.disposeAll()
+  } finally {
+    try {
+      lockHolder.kill()
+    } catch {}
+    globalThis.__DSH_INCOGNITO__.map.delete('sess-keep-intact')
+    globalThis.__DSH_INCOGNITO__.map.delete('sess-blocked-by-lock')
+    process.env.DSH_HOME = savedHome
+  }
+})
+
+await check('收口#2 incognito.config.json 损坏时在 status / status json / default 告警，重新保存后清除', async () => {
+  const cfgRoot = await mkdtemp(join(tmpdir(), 'incognito-corrupt-cfg-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = cfgRoot
+  await writeFile(join(cfgRoot, 'incognito.config.json'), '{broken-config', 'utf8')
+  try {
+    const hostCfg = makeContext(services)
+    plugin.apply(hostCfg.ctx)
+    await sleep(80)
+    const cmdCfg = hostCfg.commands.get('incognito')
+    const runCfg = (rawInput, id = 'sess-cfg-warn') =>
+      cmdCfg.handler({
+        commandId: 'test',
+        rawInput,
+        signal: new AbortController().signal,
+        agent: { session: { id, header: { cwd: cfgRoot } }, ctx: hostCfg.ctx },
+      })
+
+    const stText = await runCfg('status')
+    assert.match(stText.text, /警告：配置文件 incognito\.config\.json 解析失败/u, 'status 未告警配置文件损坏')
+
+    const stJson = JSON.parse((await runCfg('status json')).text)
+    assert.equal(stJson.warning?.code, 'config-corrupt', 'status json 未返回 config-corrupt 告警')
+
+    const defText = await runCfg('default')
+    assert.match(defText.text, /警告：配置文件 incognito\.config\.json 解析失败/u, 'default 未告警配置文件损坏')
+
+    await runCfg('default inject=off write=off burn=on auto=off')
+    const stJsonAfter = JSON.parse((await runCfg('status json')).text)
+    assert.equal(stJsonAfter.warning, null, '重新保存有效配置后未清除 config-corrupt 告警')
+    await hostCfg.disposeAll()
+  } finally {
+    process.env.DSH_HOME = savedHome
+  }
+})
+
+await check('收口#3 运行期跨进程实时感知：另一进程新写入的 burn=off 会话无需重启即可被拦截', async () => {
+  const liveRoot = await mkdtemp(join(tmpdir(), 'incognito-live-sync-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = liveRoot
+  const otherProcId = 'sess-written-live-by-proc-a'
+  try {
+    const hostLive = makeContext(services)
+    plugin.apply(hostLive.ctx)
+    await sleep(80)
+    assert.equal(registry(otherProcId), undefined)
+
+    // Process A writes a new burn=off session to sessions.json while hostLive is already running
+    await mkdir(join(liveRoot, 'dsh-incognito'), { recursive: true })
+    await writeFile(
+      join(liveRoot, 'dsh-incognito', 'sessions.json'),
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [otherProcId]: {
+            injectMemory: false,
+            writeMemory: false,
+            burnAfterRead: false,
+            since: Date.now(),
+            ownerPid: process.pid,
+            ownerBootId: 'live-proc-a',
+            updatedAt: Date.now(),
+          },
+        },
+        pendingBurns: {},
+      }),
+      'utf8',
+    )
+
+    const decision = await hostLive.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: otherProcId } } }, next)
+    assert.equal(decision.kind, 'deny', '运行期未实时同步另一进程写入的 burn=off 会话！')
+    await hostLive.disposeAll()
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(otherProcId)
+    process.env.DSH_HOME = savedHome
+  }
+})
+
 await host.disposeAll()
 
 // ---------------------------------------------------------------------------

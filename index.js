@@ -198,18 +198,63 @@ function coerceConfig(raw) {
   }
 }
 
+const MAX_BURNED_IDS = 1000
+
+function markBurned(id) {
+  if (!id) return
+  const set = registry().burned
+  if (set.has(id)) set.delete(id)
+  set.add(id)
+  if (set.size > MAX_BURNED_IDS) {
+    for (const oldest of set) {
+      if (set.size <= MAX_BURNED_IDS) break
+      if (pendingSpoolPurges.has(oldest)) continue
+      set.delete(oldest)
+    }
+  }
+}
+
+let configWarning = null
+
+function formatConfigWarning(warn = configWarning) {
+  if (!warn) return ''
+  return `警告：配置文件 incognito.config.json 解析失败（${warn.error}），当前已临时回退为内置默认组合（关/关/开，自动开启=关）。请修复文件或运行 /incognito default 重新保存。`
+}
+
 function readConfigSync() {
   try {
-    return coerceConfig(JSON.parse(readFileSync(configPath(), 'utf8')))
-  } catch {
+    const raw = JSON.parse(readFileSync(configPath(), 'utf8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      configWarning = { code: 'config-corrupt', error: 'invalid-root-structure', path: configPath() }
+      return coerceConfig(null)
+    }
+    configWarning = null
+    return coerceConfig(raw)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      configWarning = null
+    } else {
+      configWarning = { code: 'config-corrupt', error: String(error?.code ?? error?.message ?? error), path: configPath() }
+    }
     return coerceConfig(null)
   }
 }
 
 async function readConfig() {
   try {
-    return coerceConfig(JSON.parse(await readFile(configPath(), 'utf8')))
-  } catch {
+    const raw = JSON.parse(await readFile(configPath(), 'utf8'))
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      configWarning = { code: 'config-corrupt', error: 'invalid-root-structure', path: configPath() }
+      return coerceConfig(null)
+    }
+    configWarning = null
+    return coerceConfig(raw)
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      configWarning = null
+    } else {
+      configWarning = { code: 'config-corrupt', error: String(error?.code ?? error?.message ?? error), path: configPath() }
+    }
     return coerceConfig(null)
   }
 }
@@ -448,10 +493,13 @@ async function withStateLock(target, fn) {
       await waitMs(25)
     }
   }
+  if (!acquired) {
+    return false
+  }
   try {
-    return await fn(acquired)
+    return await fn(true)
   } finally {
-    if (acquired) await unlink(lockPath).catch(() => {})
+    await unlink(lockPath).catch(() => {})
   }
 }
 
@@ -479,6 +527,48 @@ function serializePendingBurnRecord(id, record) {
     ownerPid: typeof record.ownerPid === 'number' ? record.ownerPid : process.pid,
     ownerBootId: typeof record.ownerBootId === 'string' ? record.ownerBootId : processBootId,
     updatedAt: typeof record.updatedAt === 'number' ? record.updatedAt : Date.now(),
+  }
+}
+
+let lastSessionsDiskPath = ''
+let lastSessionsDiskMtimeMs = -1
+
+async function syncSessionsFromDiskIfChanged() {
+  const target = sessionsStatePath()
+  let st
+  try {
+    st = await stat(target)
+  } catch {
+    return
+  }
+  if (target === lastSessionsDiskPath && st.mtimeMs === lastSessionsDiskMtimeMs) return
+  lastSessionsDiskPath = target
+  lastSessionsDiskMtimeMs = st.mtimeMs
+  let parsed
+  try {
+    parsed = JSON.parse(await readFile(target, 'utf8'))
+  } catch {
+    return
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+  if (!parsed.sessions || typeof parsed.sessions !== 'object' || Array.isArray(parsed.sessions)) return
+  const map = registry().map
+  for (const [id, raw] of Object.entries(parsed.sessions)) {
+    if (!raw || typeof raw !== 'object') continue
+    if (dirtySessions.has(id) || deletedSessions.has(id) || map.has(id)) continue
+    // Sync non-burn (persistent) sessions written by another live process into memory on demand.
+    if (raw.burnAfterRead === false) {
+      const restored = {
+        ...coerceMode(raw),
+        since: typeof raw.since === 'number' ? raw.since : Date.now(),
+        ownerPid: typeof raw.ownerPid === 'number' ? raw.ownerPid : undefined,
+        ownerBootId: typeof raw.ownerBootId === 'string' ? raw.ownerBootId : undefined,
+        updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : undefined,
+      }
+      if (typeof raw.archivedAt === 'number') restored.archivedAt = raw.archivedAt
+      if (typeof raw.inheritedFrom === 'string') restored.inheritedFrom = raw.inheritedFrom
+      map.set(id, restored)
+    }
   }
 }
 
@@ -554,6 +644,13 @@ async function mergeAndPersistRuntimeState(target) {
   })
 
   if (ok) {
+    try {
+      const st = await stat(target)
+      lastSessionsDiskPath = target
+      lastSessionsDiskMtimeMs = st.mtimeMs
+    } catch {
+      /* ignore */
+    }
     for (const [id, ts] of dirtySessSnap.entries()) {
       if (dirtySessions.get(id) === ts) dirtySessions.delete(id)
     }
@@ -615,8 +712,12 @@ async function hydrateRuntimeState(ctx) {
   syncRegistryConfig(cfg)
 
   let parsed
+  const target = sessionsStatePath()
   try {
-    parsed = JSON.parse(await readFile(sessionsStatePath(), 'utf8'))
+    const st = await stat(target)
+    lastSessionsDiskPath = target
+    lastSessionsDiskMtimeMs = st.mtimeMs
+    parsed = JSON.parse(await readFile(target, 'utf8'))
   } catch (error) {
     if (error?.code !== 'ENOENT') {
       await recordCorruptSessionsState(ctx, String(error?.code ?? error?.message ?? error))
@@ -654,7 +755,7 @@ async function hydrateRuntimeState(ctx) {
     for (const [id, since] of Object.entries(parsed.pendingSpoolPurges)) {
       if (!id) continue
       pendingSpoolPurges.set(id, typeof since === 'number' ? since : Date.now())
-      registry().burned.add(id)
+      markBurned(id)
       await retryPendingSpoolPurge(id, 0).catch(() => {})
     }
   }
@@ -680,7 +781,10 @@ async function writeDefaultMode(patch) {
   const current = await readConfig()
   const nextCfg = coerceConfig({ ...current, ...patch })
   const persisted = await atomicWriteJson(configPath(), nextCfg)
-  if (persisted) syncRegistryConfig(nextCfg)
+  if (persisted) {
+    configWarning = null
+    syncRegistryConfig(nextCfg)
+  }
   return { mode: coerceMode(nextCfg), config: nextCfg, persisted }
 }
 
@@ -1010,7 +1114,7 @@ async function burn(ctx, id, reason) {
 }
 
 async function executeBurnDeletion(ctx, id, directory, cache) {
-  registry().burned.add(id)
+  markBurned(id)
   const removed = []
   const problems = []
   const residuals = []
@@ -1220,7 +1324,7 @@ async function purgeSessionSpool(id, options = {}) {
     }
   }
   if (skippedLocked > 0 && scheduleOnLock) {
-    registry().burned.add(id)
+    markBurned(id)
     setOwnedSpoolPurge(id)
     await persistRuntimeState()
     scheduleSpoolPurgeRetry(id, 0)
@@ -1664,7 +1768,7 @@ async function burnOnce(ctx, id, reason) {
     return { ok: false, refused: true, message: `已拒绝删除：${problem}。未删除任何文件。` }
   }
 
-  registry().burned.add(id)
+  markBurned(id)
   const cache = projCachePath(id)
   setOwnedPendingBurn(id, { directory, reason, since: Date.now() })
   await persistRuntimeState()
@@ -1719,7 +1823,7 @@ async function burnOnce(ctx, id, reason) {
 async function reapStartupBurn(ctx, id, entry) {
   const result = await burn(ctx, id, 'startup-reap')
   if (result.notFound) {
-    registry().burned.add(id)
+    markBurned(id)
     const cache = projCachePath(id)
     await rm(cache, { force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {})
     await purgeSessionSpool(id).catch(() => ({ purged: 0, skippedLocked: 0 }))
@@ -1836,6 +1940,8 @@ async function enable(ctx, invocation, mode, note) {
   if (note) lines.push(note)
   const hydrateNote = consumeCommandHydrateWarning()
   if (hydrateNote) lines.push(hydrateNote)
+  const cfgNote = formatConfigWarning()
+  if (cfgNote) lines.push(cfgNote)
   if (mode.burnAfterRead) {
     const hasPriorHistory = Boolean(logPath) || isLikelyExistingSessionOnDiskSync(id)
     if (hasPriorHistory) {
@@ -1876,6 +1982,7 @@ const CONFIRM_WORDS = new Set(['confirm', '确认', '--confirm'])
 async function disable(ctx, invocation, tokens = []) {
   const id = sessionIdOf(invocation)
   if (!id) return { kind: 'error', text: '当前没有活动会话。' }
+  if (!entryFor(id)) await syncSessionsFromDiskIfChanged()
   const entry = entryFor(id)
   if (!entry) return { kind: 'success', text: '当前会话不在无痕模式，未做改动。' }
 
@@ -1938,16 +2045,35 @@ async function disable(ctx, invocation, tokens = []) {
 async function status(ctx, invocation, tokens = []) {
   const id = sessionIdOf(invocation)
   const defaults = await readDefaultMode()
+  if (id && !entryFor(id)) await syncSessionsFromDiskIfChanged()
   const entry = entryFor(id)
   if (!id) return { kind: 'error', text: '当前没有活动会话。' }
   const hs = runtimeHookHandshake()
   const guard = await hookGuardState()
-  const warningPayload = hydrateWarning
+  const warnings = []
+  if (hydrateWarning) {
+    warnings.push({
+      code: hydrateWarning.code,
+      error: hydrateWarning.error,
+      backupPath: hydrateWarning.backupPath,
+      message: formatHydrateWarning(hydrateWarning),
+    })
+  }
+  if (configWarning) {
+    warnings.push({
+      code: configWarning.code,
+      error: configWarning.error,
+      path: configWarning.path,
+      message: formatConfigWarning(configWarning),
+    })
+  }
+  const warningPayload = warnings.length > 0
     ? {
-        code: hydrateWarning.code,
-        error: hydrateWarning.error,
-        backupPath: hydrateWarning.backupPath,
-        message: formatHydrateWarning(hydrateWarning),
+        code: warnings[0].code,
+        error: warnings[0].error,
+        backupPath: warnings[0].backupPath,
+        message: warnings.map(w => w.message).join('\n'),
+        all: warnings,
       }
     : null
   if (tokens[0]?.toLowerCase() === 'json') {
@@ -2001,14 +2127,18 @@ async function status(ctx, invocation, tokens = []) {
 async function defaultCommand(invocation, tokens) {
   if (tokens.length === 0) {
     const current = await readConfig()
+    const lines = []
+    const cfgWarn = formatConfigWarning()
+    if (cfgWarn) lines.push(cfgWarn)
+    lines.push(
+      `已保存的默认组合：${describeMode(current)}`,
+      `新会话自动开启：${current.autoEnableNewSessions ? '开' : '关'}`,
+      `配置文件：${configPath()}`,
+      '用 /incognito default inject=on write=off burn=on auto=off 修改。',
+    )
     return {
       kind: 'success',
-      text: [
-        `已保存的默认组合：${describeMode(current)}`,
-        `新会话自动开启：${current.autoEnableNewSessions ? '开' : '关'}`,
-        `配置文件：${configPath()}`,
-        '用 /incognito default inject=on write=off burn=on auto=off 修改。',
-      ].join('\n'),
+      text: lines.join('\n'),
     }
   }
   const { mode, errors } = parseModeTokens(tokens, await readConfig())
@@ -2208,6 +2338,10 @@ export function apply(ctx) {
     const session = exec?.agent?.session
     const id = session?.id
     let entry = entryFor(id)
+    if (!entry && id) {
+      await syncSessionsFromDiskIfChanged()
+      entry = entryFor(id)
+    }
     if (!entry && id && registry().burned.has(id)) {
       entry = { injectMemory: false, writeMemory: false, burnAfterRead: true }
     }
@@ -2228,6 +2362,7 @@ export function apply(ctx) {
     await ready
     const agent = payload?.agent
     const session = agent?.session
+    if (session?.id && !entryFor(session.id)) await syncSessionsFromDiskIfChanged()
     const entry = entryFor(session?.id) ?? entryFor(parentSessionIdOf(session))
     if (entry) installHint(ctx, agent, entry)
   }, { global: true })
