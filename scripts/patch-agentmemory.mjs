@@ -1,0 +1,214 @@
+#!/usr/bin/env node
+/**
+ * Idempotent patcher for the AgentMemory DSH integration.
+ *
+ * The integration (`@agentmemory/agentmemory`, `dist/integrations/dsh.mjs`)
+ * always reports a session to the daemon. Incognito mode needs four places
+ * where it first consults the shared switch state written by this bundle.
+ *
+ * Usage:
+ *   node scripts/patch-agentmemory.mjs              apply (backs up first)
+ *   node scripts/patch-agentmemory.mjs --check      report guard state only
+ *   node scripts/patch-agentmemory.mjs --restore    restore the backup
+ *   node scripts/patch-agentmemory.mjs --file PATH  target another copy
+ */
+
+import { copyFile, readFile, stat, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { homedir } from 'node:os'
+
+const MARK = '[dsh-incognito]'
+
+const TARGETS = [
+  join(homedir(), 'AppData', 'Roaming', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  join(homedir(), '.npm-global', 'lib', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+  join(process.env.APPDATA ?? '', 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs'),
+]
+
+const PATCHES = [
+  {
+    id: 'helper',
+    marker: `\t// ${MARK} Shared per-session switch state`,
+    find: '\tasync function post(path, body, signal) {\n',
+    replace: [
+      `\t// ${MARK} Shared per-session switch state, written by the dsh-incognito bundle.`,
+      '\tconst incognitoOf = (id) => {',
+      '\t\ttry {',
+      '\t\t\tconst shared = globalThis.__DSH_INCOGNITO__;',
+      '\t\t\tconst map = shared && shared.map instanceof Map ? shared.map : undefined;',
+      '\t\t\tconst entry = map && id ? map.get(id) : undefined;',
+      '\t\t\treturn entry && typeof entry === "object" ? entry : undefined;',
+      '\t\t} catch {',
+      '\t\t\treturn undefined;',
+      '\t\t}',
+      '\t};',
+      '\tasync function post(path, body, signal) {',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'observe',
+    marker: `\t\t// ${MARK} Memory-write-off sessions report nothing`,
+    find: '\tfunction observe(session, state, event, hookType, data) {\n',
+    replace: [
+      '\tfunction observe(session, state, event, hookType, data) {',
+      `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write.`,
+      '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'session-start',
+    marker: `\t\t\t// ${MARK} A memory-write-off session never registers`,
+    find: '\t\t\tenqueue(current, async () => {\n',
+    replace: [
+      `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
+      '\t\t\tif (incognitoOf(session.id)?.writeMemory !== false) enqueue(current, async () => {',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'session-end',
+    marker: `\t\t// ${MARK} A memory-write-off session never reports its end`,
+    find: '\t\tenqueue(state, () => post("/session/end", { sessionId: id }));\n',
+    replace: [
+      `\t\t// ${MARK} A memory-write-off session never reports its end.`,
+      '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+      '',
+    ].join('\n'),
+  },
+  {
+    id: 'pre-step',
+    marker: `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context`,
+    find: '\t\tconst decision = await next();\n',
+    scope: '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {\n',
+    replace: [
+      `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context.`,
+      '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
+      '\t\tconst decision = await next();',
+      '',
+    ].join('\n'),
+  },
+]
+
+function parseArgs(argv) {
+  const options = { mode: 'apply', file: undefined }
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]
+    if (token === '--check') options.mode = 'check'
+    else if (token === '--restore') options.mode = 'restore'
+    else if (token === '--file') options.file = argv[(index += 1)]
+  }
+  return options
+}
+
+async function firstExisting() {
+  for (const candidate of TARGETS) {
+    if (!candidate) continue
+    try {
+      await stat(candidate)
+      return resolve(candidate)
+    } catch {
+      /* try the next location */
+    }
+  }
+  return undefined
+}
+
+/** Locate one anchor, optionally scoped to the first occurrence of an owner line. */
+function locate(text, patch) {
+  const scoped = patch.scope ? text.indexOf(patch.scope) : 0
+  if (scoped < 0) return -1
+  return text.indexOf(patch.find, scoped + (patch.scope ? patch.scope.length : 0))
+}
+
+function countOccurrences(text, needle) {
+  let count = 0
+  let at = text.indexOf(needle)
+  while (at >= 0) {
+    count += 1
+    at = text.indexOf(needle, at + needle.length)
+  }
+  return count
+}
+
+async function main() {
+  const options = parseArgs(process.argv.slice(2))
+  const file = options.file ? resolve(options.file) : await firstExisting()
+  if (!file) {
+    console.error('找不到 @agentmemory/agentmemory 的 dsh.mjs。用 --file 指定路径。')
+    process.exitCode = 2
+    return
+  }
+  const backup = `${file}.bak`
+
+  if (options.mode === 'restore') {
+    await copyFile(backup, file)
+    console.log(`已还原：${file}\n来源：${backup}`)
+    return
+  }
+
+  const raw = await readFile(file, 'utf8')
+  const crlf = raw.includes('\r\n')
+  const text = crlf ? raw.replaceAll('\r\n', '\n') : raw
+  const guarded = patch => text.includes(patch.marker)
+
+  if (options.mode === 'check') {
+    console.log(`目标：${file}`)
+    let done = 0
+    for (const patch of PATCHES) {
+      const ok = guarded(patch)
+      if (ok) done += 1
+      const detail = ok ? '守卫已就位' : (locate(text, patch) >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
+      console.log(`  ${ok ? '✔' : '✘'} ${patch.id.padEnd(14)} ${detail}`)
+    }
+    console.log(done === PATCHES.length ? '结论：守卫齐全。' : `结论：${done}/${PATCHES.length} 处守卫在位。`)
+    return
+  }
+
+  if (PATCHES.every(guarded)) {
+    console.log(`无需改动：${file} 的 ${PATCHES.length} 处守卫都已存在。`)
+    return
+  }
+
+  let next = text
+  const missing = []
+  for (const patch of PATCHES) {
+    if (guarded(patch)) continue
+    const at = locate(next, patch)
+    if (at < 0) {
+      missing.push(`${patch.id}:anchor-missing`)
+      continue
+    }
+    const found = next.slice(at, at + patch.find.length)
+    const searchRegion = patch.scope
+      ? next.slice(next.indexOf(patch.scope) + patch.scope.length, next.indexOf('\n\t});', next.indexOf(patch.scope)) + 1 || undefined)
+      : next
+    if (countOccurrences(searchRegion, found) !== 1) {
+      missing.push(`${patch.id}:anchor-ambiguous`)
+      continue
+    }
+    next = next.slice(0, at) + patch.replace + next.slice(at + patch.find.length)
+  }
+
+  if (missing.length > 0) {
+    console.error(`未写入，以下锚点不匹配 → ${missing.join(', ')}`)
+    console.error('该文件可能已被改动；用 --check 复核，或升级后重新执行。')
+    process.exitCode = 3
+    return
+  }
+
+  try {
+    await stat(backup)
+    console.log(`备份已存在，保留原件：${backup}`)
+  } catch {
+    await copyFile(file, backup)
+    console.log(`已备份：${backup}`)
+  }
+
+  await writeFile(file, crlf ? next.replaceAll('\n', '\r\n') : next, 'utf8')
+  console.log(`已写入 ${PATCHES.length} 处守卫：${file}`)
+  console.log('记忆开关生效需要重启 DSH 进程。')
+}
+
+await main()

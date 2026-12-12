@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "无痕模式",
+    "description": "增加 `/incognito` 命令，按会话独立控制三个开关：是否带入历史记忆、是否写入共享记忆、结束后是否焚毁本地记录。`/incognito` 交互选择本次组合，`/incognito on` 沿用已保存的默认组合，`/incognito status` 查看当前实际状态，`/incognito off` 退出无痕。开关关闭时对应的记忆检索与写入工具会被拒绝。焚毁只删除本会话自己的日志目录与投影缓存，不触碰其他会话；记忆中台已经存下的内容不受影响。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

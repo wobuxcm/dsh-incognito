@@ -1,0 +1,450 @@
+#!/usr/bin/env node
+/**
+ * Headless self-test for dsh-incognito.
+ *
+ * Phase A drives the real plugin through a stub Cordis context: command
+ * parsing, default-mode persistence, the tool guard, and both the positive and
+ * negative paths of burn-after-read (including a session that must survive).
+ *
+ * Phase B loads the *patched* AgentMemory integration with a stubbed `fetch`
+ * and proves that a memory-write-off session never reaches the network, while a
+ * normal session still does — and that memory-in still works with writing off.
+ *
+ * Usage:
+ *   node scripts/selftest.mjs
+ *   AGENTMEMORY_HOOK=<path to dsh.mjs> node scripts/selftest.mjs
+ */
+
+import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const packageRoot = fileURLToPath(new URL('..', import.meta.url))
+const root = await mkdtemp(join(tmpdir(), 'incognito-selftest-'))
+
+process.env.DSH_HOME = root
+process.env.AGENTMEMORY_CAPTURE_SPOOL = 'false'
+process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = join(root, 'spool')
+
+const PROJECT = '--C-Users-test-project--'
+const ids = {
+  a: 'session-11111111-1111-4111-8111-111111111111',
+  b: 'session-22222222-2222-4222-8222-222222222222',
+  x: 'session-33333333-3333-4333-8333-333333333333',
+  fresh: 'session-44444444-4444-4444-8444-444444444444',
+}
+
+const results = []
+let failures = 0
+
+async function check(name, body) {
+  try {
+    await body()
+    results.push(`  PASS  ${name}`)
+  } catch (error) {
+    failures += 1
+    results.push(`  FAIL  ${name}\n        ${String(error?.message ?? error).split('\n').join('\n        ')}`)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const logPaths = new Map()
+
+async function seedSession(id) {
+  const directory = join(root, 'sessions', PROJECT, id)
+  await mkdir(directory, { recursive: true })
+  const log = join(directory, 'session.v4.jsonl.zstd')
+  await writeFile(log, '{"fake":true}\n')
+  const cache = join(root, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+  await mkdir(dirname(cache), { recursive: true })
+  await writeFile(cache, '{}')
+  logPaths.set(id, log)
+  return { directory, log, cache }
+}
+
+function makeContext(services) {
+  const handlers = new Map()
+  const disposers = []
+  const commands = new Map()
+  const ctx = {
+    logger: { warn() {}, info() {}, debug() {}, error() {} },
+    reflect: { get: key => services[key] },
+    on(event, handler) {
+      const list = handlers.get(event) ?? []
+      list.push(handler)
+      handlers.set(event, list)
+      return () => {}
+    },
+    effect(factory) {
+      const dispose = typeof factory === 'function' ? factory() : undefined
+      if (typeof dispose === 'function') disposers.push(dispose)
+      return () => {}
+    },
+    commands: {
+      register(definition) {
+        commands.set(definition.name, definition)
+        return () => {}
+      },
+    },
+  }
+  async function emit(event, ...args) {
+    let last
+    for (const handler of handlers.get(event) ?? []) last = await handler(...args)
+    return last
+  }
+  async function disposeAll() {
+    for (const dispose of disposers.reverse()) await dispose()
+  }
+  return { ctx, commands, handlers, emit, disposeAll }
+}
+
+const registry = id => globalThis.__DSH_INCOGNITO__?.map?.get(id)
+const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))
+
+// ---------------------------------------------------------------------------
+// Phase A — plugin behavior
+// ---------------------------------------------------------------------------
+
+const plugin = await import(pathToFileURL(join(packageRoot, 'index.js')).href)
+
+let archiveEmitCount = 0
+const services = {
+  sessionPersistence: {
+    async stat(id) {
+      const path = logPaths.get(id)
+      return path ? { location: { kind: 'jsonl', path } } : undefined
+    },
+  },
+  workspaceRegistry: {
+    async archiveSession(sessionId) {
+      archiveEmitCount += 1
+      await host.emit('workspace/session-archived', { sessionId })
+    },
+  },
+  userQuestions: {
+    async ask() {
+      throw Object.assign(new Error('no answerer'), { code: 'NO_PROVIDER' })
+    },
+  },
+}
+
+const host = makeContext(services)
+plugin.apply(host.ctx)
+const command = host.commands.get('incognito')
+const run = (rawInput, id) =>
+  command.handler({
+    commandId: 'test',
+    rawInput,
+    signal: new AbortController().signal,
+    agent: { session: { id, header: { cwd: root } }, ctx: host.ctx },
+  })
+
+const next = async () => ({ kind: 'enter' })
+
+await seedSession(ids.a)
+await seedSession(ids.b)
+await seedSession(ids.x)
+
+await check('命令注册成功', () => {
+  assert.ok(command, '未注册 /incognito')
+  assert.equal(command.name, 'incognito')
+})
+
+await check('未开启时 status 如实报告', async () => {
+  const result = await run('status', ids.a)
+  assert.equal(result.kind, 'success')
+  assert.match(result.text, /不在无痕模式/u)
+})
+
+await check('on 使用默认组合 false/false/true', async () => {
+  const result = await run('on', ids.a)
+  assert.equal(result.kind, 'success', result.text)
+  const entry = registry(ids.a)
+  assert.deepEqual(
+    { i: entry.injectMemory, w: entry.writeMemory, b: entry.burnAfterRead },
+    { i: false, w: false, b: true },
+  )
+})
+
+await check('status 显示三个开关与日志路径', async () => {
+  const result = await run('status', ids.a)
+  assert.match(result.text, /记忆带入=关/u)
+  assert.match(result.text, /记忆写入=关/u)
+  assert.match(result.text, /阅后即焚=开/u)
+  assert.match(result.text, /上报拦截：/u)
+  assert.match(result.text, /session\.v4\.jsonl\.zstd/u)
+})
+
+await check('default 写入并回读配置文件', async () => {
+  const saved = await run('default inject=on write=off burn=on', ids.a)
+  assert.equal(saved.kind, 'success', saved.text)
+  const stored = JSON.parse(await readFile(join(root, 'incognito.config.json'), 'utf8'))
+  assert.deepEqual(stored, { injectMemory: true, writeMemory: false, burnAfterRead: true })
+  const shown = await run('default', ids.a)
+  assert.match(shown.text, /记忆带入=开/u)
+})
+
+await check('参数错误被拒绝', async () => {
+  const result = await run('on inject=maybe', ids.a)
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /on 或 off/u)
+})
+
+await check('注入关闭时拒绝 memory_recall', async () => {
+  await run('on inject=off write=off burn=off', ids.a)
+  const decision = await host.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: ids.a } } }, next)
+  assert.equal(decision.kind, 'deny')
+  assert.match(decision.reason, /无痕模式/u)
+})
+
+await check('注入开启时放行 memory_recall', async () => {
+  await run('on inject=on write=off burn=off', ids.a)
+  const decision = await host.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: ids.a } } }, next)
+  assert.equal(decision.kind, 'enter')
+})
+
+await check('写入关闭时拒绝 memory_save', async () => {
+  const decision = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: ids.a } } }, next)
+  assert.equal(decision.kind, 'deny')
+  assert.match(decision.reason, /记忆写入/u)
+})
+
+await check('MCP 前缀工具名：注入关闭时拒绝 mcp__agentmemory__memory_recall 与 memory_lesson_recall', async () => {
+  await run('on inject=off write=off burn=off', ids.a)
+  const d1 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_recall', agent: { session: { id: ids.a } } }, next)
+  const d2 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_lesson_recall', agent: { session: { id: ids.a } } }, next)
+  assert.equal(d1.kind, 'deny')
+  assert.equal(d2.kind, 'deny')
+})
+
+await check('MCP 前缀工具名：写入关闭时拒绝 mcp__agentmemory__memory_save 与 memory_consolidate', async () => {
+  const d1 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_save', agent: { session: { id: ids.a } } }, next)
+  const d2 = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_consolidate', agent: { session: { id: ids.a } } }, next)
+  assert.equal(d1.kind, 'deny')
+  assert.equal(d2.kind, 'deny')
+})
+
+await check('MCP 前缀工具名：注入开启时放行 mcp__agentmemory__memory_recall', async () => {
+  await run('on inject=on write=off burn=off', ids.a)
+  const d = await host.emit('tools/pre-execute', { name: 'mcp__agentmemory__memory_recall', agent: { session: { id: ids.a } } }, next)
+  assert.equal(d.kind, 'enter')
+})
+
+await check('不在无痕登记表的会话不受工具拦截', async () => {
+  const decision = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: ids.b } } }, next)
+  assert.equal(decision.kind, 'enter')
+})
+
+await check('日志路径不属于本会话时拒绝删除', async () => {
+  const entry = registry(ids.a)
+  logPaths.delete(ids.a)
+  globalThis.__DSH_INCOGNITO__.map.set(ids.a, { ...entry, burnAfterRead: true, logPath: logPaths.get(ids.x) })
+  const result = await run('off', ids.a)
+  assert.equal(result.kind, 'error', result.text)
+  assert.match(result.text, /已拒绝删除/u)
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.x)), '被误指向的会话被删除了')
+  assert.ok(existsSync(join(root, 'storages', 'session_projcache', 'sessions', `${ids.a}.json`)), '本会话缓存被提前删除')
+})
+
+await check('焚毁正例：只删除本会话目录与缓存', async () => {
+  logPaths.set(ids.a, join(root, 'sessions', PROJECT, ids.a, 'session.v4.jsonl.zstd'))
+  const result = await run('off', ids.a)
+  assert.equal(result.kind, 'success', result.text)
+  assert.equal(existsSync(join(root, 'sessions', PROJECT, ids.a)), false, '会话目录仍在')
+  assert.equal(existsSync(join(root, 'storages', 'session_projcache', 'sessions', `${ids.a}.json`)), false, '投影缓存仍在')
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.x)), '无关会话被误删')
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), '无关会话被误删')
+  assert.equal(registry(ids.a), undefined, '登记项未清除')
+})
+
+await check('阅后即焚关闭时退出不删除任何文件', async () => {
+  await run('on inject=off write=off burn=off', ids.b)
+  const result = await run('off', ids.b)
+  assert.equal(result.kind, 'success', result.text)
+  assert.ok(existsSync(join(root, 'sessions', PROJECT, ids.b)), '关闭焚毁却删除了目录')
+})
+
+await check('session/disposed 触发焚毁', async () => {
+  await run('on', ids.b)
+  await host.emit('session/disposed', { id: ids.b })
+  await sleep(120)
+  assert.equal(existsSync(join(root, 'sessions', PROJECT, ids.b)), false, '释放会话时未焚毁')
+})
+
+await check('workspace/session-archived 触发焚毁', async () => {
+  await run('on', ids.x)
+  await host.emit('workspace/session-archived', { sessionId: ids.x })
+  await sleep(120)
+  assert.equal(existsSync(join(root, 'sessions', PROJECT, ids.x)), false, '归档路径未焚毁')
+})
+
+await check('无交互界面时裸命令按默认组合开启', async () => {
+  const result = await run('', ids.fresh)
+  assert.equal(result.kind, 'success', result.text)
+  assert.match(result.text, /NO_PROVIDER/u)
+  assert.equal(registry(ids.fresh).burnAfterRead, true)
+})
+
+await check('焚毁审计日志已写入且重入归档未重复焚毁', async () => {
+  const text = await readFile(join(root, 'dsh-incognito', 'burn.log'), 'utf8')
+  const aBurns = text.split('\n').filter(line => line.includes(`burn session=${ids.a} `) && line.includes('ok=true'))
+  assert.equal(aBurns.length, 1, `期望仅 1 条成功焚毁审计，实际 ${aBurns.length} 条`)
+  assert.ok(archiveEmitCount >= 1, 'archiveSession 未触发重入路径')
+})
+
+await check('非法会话 id（含路径穿越字符）拒绝焚毁', async () => {
+  const evilId = '../escape'
+  globalThis.__DSH_INCOGNITO__.map.set(evilId, {
+    injectMemory: false,
+    writeMemory: false,
+    burnAfterRead: true,
+    since: Date.now(),
+    logPath: join(root, 'sessions', PROJECT, evilId, 'session.v4.jsonl.zstd'),
+  })
+  const result = await run('off', evilId)
+  assert.equal(result.kind, 'error')
+  assert.match(result.text, /非法路径字符|已拒绝删除/u)
+  globalThis.__DSH_INCOGNITO__.map.delete(evilId)
+})
+
+await check('status 能识别未打补丁的集成', async () => {
+  const fakeHome = join(root, 'fake-appdata')
+  const fakeHook = join(fakeHome, 'npm', 'node_modules', '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
+  await mkdir(dirname(fakeHook), { recursive: true })
+  await writeFile(fakeHook, 'export function apply() {}\n')
+  const saved = process.env.APPDATA
+  process.env.APPDATA = fakeHome
+  try {
+    const result = await run('status', ids.fresh)
+    assert.match(result.text, /上报拦截：未就位/u)
+  } finally {
+    process.env.APPDATA = saved
+  }
+})
+
+const projectLeft = existsSync(join(root, 'sessions', PROJECT))
+await check('项目目录本身保留', () => {
+  assert.ok(projectLeft, '项目目录被删除了')
+})
+
+await host.disposeAll()
+
+// ---------------------------------------------------------------------------
+// Phase B — patched AgentMemory integration
+// ---------------------------------------------------------------------------
+
+const hookPath = process.env.AGENTMEMORY_HOOK
+
+if (hookPath && existsSync(hookPath)) {
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : undefined
+    calls.push({ url: String(url), body })
+    const payload = String(url).endsWith('/context') ? { context: 'SAVED MEMORY' } : {}
+    return { ok: true, status: 200, json: async () => payload }
+  }
+
+  const hook = await import(pathToFileURL(hookPath).href)
+  const memory = makeContext({})
+  hook.apply(memory.ctx, { url: 'http://127.0.0.1:9' })
+  await sleep(60)
+
+  const paths = () => calls.map(call => call.url.replace(/^.*\/agentmemory/u, ''))
+  const count = suffix => paths().filter(path => path === suffix).length
+  const sessionOf = id => ({ id, header: { cwd: root } })
+  const step = async session => {
+    const decision = await memory.emit(
+      'agent/pre-step',
+      { agent: { session }, signal: new AbortController().signal },
+      async () => ({ kind: 'enter', messages: [{ id: 'seed', role: 'user', content: [{ type: 'text', text: 'hi' }] }] }),
+    )
+    await sleep(60)
+    return decision
+  }
+
+  const control = sessionOf('session-control')
+  calls.length = 0
+  await memory.emit('session/created', control)
+  await memory.emit('session/event', control, {
+    seq: 1,
+    time: Date.now(),
+    type: 'user/message',
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] },
+  })
+  await sleep(120)
+  const controlDecision = await step(control)
+
+  await check('对照会话：上报照常发生', () => {
+    assert.equal(count('/session/start'), 1, '未上报 session/start')
+    assert.equal(count('/observe'), 1, '未上报 observe')
+    assert.equal(count('/context'), 1, '未取记忆上下文')
+    assert.equal(controlDecision.messages.length, 2, '未注入记忆消息')
+  })
+
+  const locked = sessionOf('session-locked-1')
+  globalThis.__DSH_INCOGNITO__ = {
+    version: 1,
+    map: new Map([['session-locked-1', { injectMemory: true, writeMemory: false, burnAfterRead: true }]]),
+  }
+  calls.length = 0
+  await memory.emit('session/created', locked)
+  await memory.emit('session/event', locked, {
+    seq: 1,
+    time: Date.now(),
+    type: 'user/message',
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'secret' }] },
+  })
+  await memory.emit('session/event', locked, {
+    seq: 2,
+    time: Date.now(),
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'reply' }] } },
+  })
+  await sleep(140)
+  const lockedDecision = await step(locked)
+  await memory.emit('session/disposed', locked)
+  await sleep(120)
+
+  await check('写入关闭：零上报（start/observe/end）', () => {
+    assert.equal(count('/session/start'), 0, '仍上报了 session/start')
+    assert.equal(count('/observe'), 0, '仍上报了 observe')
+    assert.equal(count('/session/end'), 0, '仍上报了 session/end')
+  })
+
+  await check('写入关闭但带入开启：记忆上下文仍然注入', () => {
+    assert.ok(count('/context') >= 1, '未取记忆上下文')
+    assert.equal(lockedDecision.messages.length, 2, '记忆未注入')
+    assert.match(JSON.stringify(lockedDecision.messages[1]), /SAVED MEMORY/u)
+  })
+
+  const silent = sessionOf('session-locked-2')
+  globalThis.__DSH_INCOGNITO__ = {
+    version: 1,
+    map: new Map([['session-locked-2', { injectMemory: false, writeMemory: false, burnAfterRead: true }]]),
+  }
+  calls.length = 0
+  await memory.emit('session/created', silent)
+  const silentDecision = await step(silent)
+
+  await check('带入关闭：不取记忆上下文也不注入', () => {
+    assert.equal(count('/context'), 0, '仍请求了 /context')
+    assert.equal(silentDecision.messages.length, 1, '仍注入了记忆消息')
+  })
+
+  await memory.disposeAll()
+} else {
+  results.push('  SKIP  Phase B（未提供 AGENTMEMORY_HOOK 路径或未打补丁）')
+}
+
+// ---------------------------------------------------------------------------
+
+console.log(`\ndsh-incognito 自测 @ ${root}\n`)
+console.log(results.join('\n'))
+console.log(`\n结果：${results.filter(line => line.includes('PASS')).length} 通过 / ${failures} 失败\n`)
+process.exitCode = failures === 0 ? 0 : 1

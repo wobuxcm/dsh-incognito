@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300" role="img" aria-label="One highlighted session moves into a shredder while two other sessions stay intact">
+  <g fill="none" stroke="#94A3B8" stroke-width="3">
+    <rect x="48" y="52" width="150" height="44" rx="10"/>
+    <rect x="48" y="196" width="150" height="44" rx="10"/>
+  </g>
+  <g opacity="0.45" fill="#94A3B8">
+    <rect x="64" y="68" width="70" height="6" rx="3"/>
+    <rect x="64" y="212" width="70" height="6" rx="3"/>
+  </g>
+  <rect x="48" y="124" width="150" height="44" rx="10" fill="#EEF2FF" stroke="#4F46E5" stroke-width="3"/>
+  <g fill="#4F46E5">
+    <rect x="64" y="140" width="70" height="6" rx="3"/>
+    <circle cx="168" cy="146" r="7"/>
+  </g>
+  <path d="M212 146h44" stroke="#4F46E5" stroke-width="4" stroke-linecap="round"/>
+  <path d="M246 136l12 10-12 10" fill="none" stroke="#4F46E5" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="272" y="96" width="128" height="100" rx="14" fill="#1F2937"/>
+  <rect x="292" y="118" width="88" height="10" rx="5" fill="#F8FAFC"/>
+  <g stroke="#F8FAFC" stroke-width="3" stroke-linecap="round">
+    <path d="M300 150v22"/>
+    <path d="M316 150v22"/>
+    <path d="M332 150v22"/>
+    <path d="M348 150v22"/>
+    <path d="M364 150v22"/>
+    <path d="M380 150v22"/>
+  </g>
+  <g stroke="#94A3B8" stroke-width="3" stroke-linecap="round">
+    <path d="M300 190v34"/>
+    <path d="M322 190v42"/>
+    <path d="M344 190v30"/>
+    <path d="M366 190v46"/>
+    <path d="M388 190v32"/>
+  </g>
+  <path d="M272 216h128" stroke="#4F46E5" stroke-width="4" stroke-linecap="round"/>
+  <g fill="none" stroke="#CBD5E1" stroke-width="3" stroke-dasharray="6 8">
+    <rect x="452" y="72" width="150" height="44" rx="10"/>
+    <rect x="452" y="130" width="150" height="44" rx="10"/>
+    <rect x="452" y="188" width="150" height="44" rx="10"/>
+  </g>
+</svg>
