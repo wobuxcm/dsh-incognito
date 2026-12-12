@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Incognito mode",
-    "description": "Adds a `/incognito` command with three independent per-session switches: bring saved memory in, write this session to shared memory, and burn the session's local records when it ends. `/incognito` asks for the switches, `/incognito on` uses the saved default, `/incognito status` shows what is active, and `/incognito off` leaves the mode. Recalling and saving are refused while their switch is off. Burning deletes only this session's own log directory and projection cache under DSH_HOME and never another session; records the memory daemon already holds are not affected.",
+    "description": "Adds a header incognito button (for both active and new blank sessions) and `/incognito` commands with three independent per-session switches: bring saved memory in, write this session to shared memory, and burn local records on exit, plus an optional auto-enable toggle for new sessions. While active, the session is hidden from search and context-insight views and disabled memory tools are blocked. Burning immediately evicts this session's logs (including prior history of the same session), search index, projection cache, and orphan attachments without touching other sessions or records already stored in the memory daemon.",
     "detail": "docs/DETAIL.md"
   }
 }
