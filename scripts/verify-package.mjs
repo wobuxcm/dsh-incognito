@@ -41,6 +41,21 @@ const manifest = await json('package.json')
 if (manifest) {
   if (!manifest.name) problems.push('package.json: 缺 name')
   if (manifest.type !== 'module') problems.push('package.json: type 必须是 module')
+  if (typeof manifest.engines?.node !== 'string' || !manifest.engines.node.trim()) {
+    problems.push('package.json: engines.node 缺失')
+  } else {
+    notes.push(`package.json engines.node = ${manifest.engines.node}`)
+  }
+  if (typeof manifest.scripts?.test !== 'string' || !manifest.scripts.test.trim()) {
+    problems.push('package.json: scripts.test 缺失')
+  } else {
+    notes.push(`package.json scripts.test = ${manifest.scripts.test}`)
+  }
+  if (typeof manifest.scripts?.verify !== 'string' || !manifest.scripts.verify.trim()) {
+    problems.push('package.json: scripts.verify 缺失')
+  } else {
+    notes.push(`package.json scripts.verify = ${manifest.scripts.verify}`)
+  }
   if (!manifest.exports?.['.']) problems.push('package.json: exports["."] 缺失')
   if (!manifest.dsh?.bundle?.patch) problems.push('package.json: dsh.bundle.patch 缺失')
   else await mustExist(manifest.dsh.bundle.patch.replace(/^\.\//u, ''))
@@ -93,6 +108,8 @@ else {
   }
   notes.push('docs/preview.svg 合规')
 }
+
+await mustExist('.github/workflows/ci.yml')
 
 console.log(notes.map(line => `  ok    ${line}`).join('\n'))
 if (problems.length === 0) {

@@ -36,6 +36,164 @@ window.__ModuleLoader__.load({
       burnAfterRead: true,
     })
 
+    const I18N = {
+      zh: {
+        title: '无痕模式',
+        dialogAria: '无痕模式设置',
+        badgeOn: '本会话已开启',
+        badgeOff: '未开启',
+        btnActiveLabel: '无痕中',
+        btnTitleIdle: '无痕模式',
+        btnTitleActive: '无痕模式已开启（点击配置或退出）',
+        btnTitleWarn: msg => `无痕模式告警：${msg}`,
+        injectTitle: '带入历史记忆',
+        injectDesc: '关闭时不注入旧记忆并拦截检索工具',
+        writeTitle: '写入共享记忆',
+        writeDesc: '关闭时不上报记忆守护进程并拦截写入工具',
+        burnTitle: '阅后即焚',
+        burnDesc: '开启时关闭/退出将永久删除整场会话（含开启前历史）',
+        btnUpdate: '更新本会话开关',
+        btnEnable: '开启无痕',
+        btnConfirmDisable: '确认退出并删除',
+        btnDisable: '退出无痕',
+        autoEnableLabel: '新会话默认自动开启无痕',
+        btnSaveDefault: '保存为默认组合',
+        btnRefreshStatus: '刷新宿主状态',
+        errNoHost: '无法连接到宿主插件，请确认已重启 DSH。',
+        errCmdFailed: '命令执行失败',
+        errNoCmd: '未找到 /incognito 命令，请确认已重启 DSH。',
+        errExec: '执行出错',
+        errEnableFailed: '开启失败',
+        errDisableFailed: '退出失败',
+        errSaveFailed: '保存失败',
+        msgApplied: '已对本会话生效',
+        msgExited: '已退出无痕模式',
+        msgAlreadyOff: '当前会话已不在无痕模式。',
+        msgConfirmBurnKnown:
+          '宿主已开启阅后即焚：再次点击将退出无痕并永久删除整场会话本地记录（含开启无痕前的全部历史）。',
+        msgConfirmBurnUnknown:
+          '无法确认宿主阅后即焚状态（按会删除处理）：再次点击将退出无痕并确认删除。',
+        msgSavedDefault: '已保存到本机默认配置（incognito.config.json）',
+        msgAutoOn: '已开启：以后新建会话将自动进入无痕',
+        msgAutoOff: '已关闭：新建会话需手动点击右上角开启无痕',
+        msgSyncOn: burn => `已同步：无痕已开启（阅后即焚=${burn ? '开' : '关'}）`,
+        msgSyncOff: '已同步：当前会话未开启无痕',
+        msgSyncFailed: '未能同步宿主状态，请确认已重启 DSH',
+        hookRestartWarn:
+          '磁盘上的 AgentMemory 补丁已就位，但当前运行中的 DSH 进程尚未加载，请重启 DSH 使上报拦截生效。',
+        hookUnpatchedWarn:
+          'AgentMemory 上报拦截补丁尚未安装，关闭“写入共享记忆”时仍可能上报；请运行 scripts/patch-agentmemory.mjs 并重启 DSH。',
+        hookPartialWarn:
+          'AgentMemory 上报拦截补丁不完整，请重新运行 scripts/patch-agentmemory.mjs 并重启 DSH。',
+        hookIncompleteWarn:
+          '运行中的 AgentMemory 钩子守卫不完整，请运行 scripts/patch-agentmemory.mjs 并重启 DSH。',
+      },
+      en: {
+        title: 'Incognito',
+        dialogAria: 'Incognito settings',
+        badgeOn: 'Active',
+        badgeOff: 'Off',
+        btnActiveLabel: 'Incognito',
+        btnTitleIdle: 'Incognito mode',
+        btnTitleActive: 'Incognito active (click to configure or exit)',
+        btnTitleWarn: msg => `Incognito warning: ${msg}`,
+        injectTitle: 'Recall memory',
+        injectDesc: 'When off, skips memory injection and blocks recall tools',
+        writeTitle: 'Save to memory',
+        writeDesc: 'When off, skips reporting to memory daemon and blocks write tools',
+        burnTitle: 'Burn after read',
+        burnDesc: 'When on, closing/exiting permanently deletes this entire session (including prior history)',
+        btnUpdate: 'Update switches',
+        btnEnable: 'Enable incognito',
+        btnConfirmDisable: 'Confirm exit & delete',
+        btnDisable: 'Exit incognito',
+        autoEnableLabel: 'Auto-enable for new sessions',
+        btnSaveDefault: 'Save as default',
+        btnRefreshStatus: 'Refresh status',
+        errNoHost: 'Cannot reach host plugin. Please restart DSH.',
+        errCmdFailed: 'Command failed',
+        errNoCmd: '/incognito command not found. Please restart DSH.',
+        errExec: 'Execution error',
+        errEnableFailed: 'Failed to enable',
+        errDisableFailed: 'Failed to exit',
+        errSaveFailed: 'Failed to save',
+        msgApplied: 'Applied to this session',
+        msgExited: 'Exited incognito mode',
+        msgAlreadyOff: 'This session is no longer in incognito mode.',
+        msgConfirmBurnKnown:
+          'Burn-after-read is active on host: click again to exit incognito and permanently delete all local records for this session (including prior history).',
+        msgConfirmBurnUnknown:
+          'Could not verify host burn-after-read status (assuming delete): click again to exit incognito and confirm deletion.',
+        msgSavedDefault: 'Saved to local defaults (incognito.config.json)',
+        msgAutoOn: 'Enabled: new sessions will start in incognito automatically',
+        msgAutoOff: 'Disabled: enable incognito manually on new sessions',
+        msgSyncOn: burn => `Synced: incognito active (burn-after-read=${burn ? 'on' : 'off'})`,
+        msgSyncOff: 'Synced: incognito is off for this session',
+        msgSyncFailed: 'Failed to sync host status. Please restart DSH.',
+        hookRestartWarn:
+          'AgentMemory hook patch is installed on disk but not loaded in this DSH process. Restart DSH to activate upload blocking.',
+        hookUnpatchedWarn:
+          'AgentMemory hook patch is missing; disabling memory writes may still report events. Run scripts/patch-agentmemory.mjs and restart DSH.',
+        hookPartialWarn:
+          'AgentMemory hook patch is incomplete. Re-run scripts/patch-agentmemory.mjs and restart DSH.',
+        hookIncompleteWarn:
+          'Live AgentMemory hook guards are incomplete. Run scripts/patch-agentmemory.mjs and restart DSH.',
+      },
+    }
+
+    function detectLocale() {
+      let raw = ''
+      try {
+        const docLang = typeof document !== 'undefined' ? document.documentElement?.lang : ''
+        if (typeof docLang === 'string' && docLang.trim()) {
+          raw = docLang.trim()
+        } else if (typeof navigator !== 'undefined' && typeof navigator.language === 'string' && navigator.language.trim()) {
+          raw = navigator.language.trim()
+        }
+      } catch {
+        /* ignore */
+      }
+      if (!raw) return 'zh'
+      return raw.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+    }
+
+    function createTranslator(locale = detectLocale()) {
+      const table = I18N[locale] || I18N.zh
+      return (key, ...args) => {
+        const entry = table[key] ?? I18N.zh[key]
+        return typeof entry === 'function' ? entry(...args) : entry
+      }
+    }
+
+    function computeHookWarning(hook, state, tr = createTranslator()) {
+      if (!hook || typeof hook !== 'object') return null
+      const active = Boolean(state?.active)
+      const mode = state?.mode || null
+      const autoEnable = Boolean(state?.autoEnable)
+      const defaults = state?.defaults || hostDefaults
+      const writeBlocked =
+        (active && mode?.writeMemory === false) ||
+        (autoEnable && defaults?.writeMemory === false)
+      if (!writeBlocked) return null
+      const live = Boolean(hook.live)
+      const complete = Boolean(hook.complete)
+      const disk = typeof hook.disk === 'string' ? hook.disk : ''
+      if (disk === 'absent' && !live) return null
+      if (disk === 'patched' && !live) {
+        return { code: 'hook-restart-required', message: tr('hookRestartWarn') }
+      }
+      if (disk === 'unpatched' || disk === 'partial') {
+        return {
+          code: disk === 'partial' ? 'hook-partial' : 'hook-unpatched',
+          message: tr(disk === 'partial' ? 'hookPartialWarn' : 'hookUnpatchedWarn'),
+        }
+      }
+      if (live && !complete && disk !== 'patched') {
+        return { code: 'hook-incomplete', message: tr('hookIncompleteWarn') }
+      }
+      return null
+    }
+
     // In-memory mirror of the host's `incognito.config.json` (single source of truth).
     let hostDefaults = { ...FALLBACK_DEFAULTS }
     let hostAutoEnable = false
@@ -102,25 +260,42 @@ window.__ModuleLoader__.load({
       try {
         const loc = window.location?.href || `${window.location?.origin || ''}/`
         const page = new URL(loc)
-        let base = page
-        if (typeof document !== 'undefined' && document.baseURI) {
+        let hasExplicitBase = false
+        if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
           try {
-            const declared = new URL(document.baseURI, page)
-            if (declared.origin === page.origin) base = declared
+            hasExplicitBase = Boolean(document.querySelector('base[href]'))
           } catch {
             /* ignore */
           }
         }
-        const root = new URL(base.href)
-        const marker = root.pathname.indexOf('/plugins/')
-        if (marker >= 0) {
-          root.pathname = root.pathname.slice(0, marker + 1)
-        } else if (!root.pathname.endsWith('/')) {
-          root.pathname = `${root.pathname.replace(/\/[^/]*$/u, '')}/`
+        if (typeof document !== 'undefined' && document.baseURI) {
+          try {
+            const declared = new URL(document.baseURI, page)
+            if (declared.origin === page.origin && (declared.pathname !== page.pathname || hasExplicitBase)) {
+              const root = new URL(declared.href)
+              const marker = root.pathname.indexOf('/plugins/')
+              if (marker >= 0) {
+                root.pathname = root.pathname.slice(0, marker + 1)
+              } else if (!root.pathname.endsWith('/')) {
+                root.pathname = `${root.pathname.replace(/\/[^/]*$/u, '')}/`
+              }
+              root.search = ''
+              root.hash = ''
+              return new URL(path.slice(1), root).toString()
+            }
+          } catch {
+            /* ignore */
+          }
         }
-        root.search = ''
-        root.hash = ''
-        return new URL(path.slice(1), root).toString()
+        const marker = page.pathname.indexOf('/plugins/')
+        if (marker >= 0) {
+          const root = new URL(page.href)
+          root.pathname = page.pathname.slice(0, marker + 1)
+          root.search = ''
+          root.hash = ''
+          return new URL(path.slice(1), root).toString()
+        }
+        return new URL(path, page.origin).toString()
       } catch {
         return path
       }
@@ -223,11 +398,17 @@ window.__ModuleLoader__.load({
   margin-bottom: 10px;
   padding: 7px 9px;
   border-radius: 8px;
-  border: 1px solid rgba(239, 68, 68, 0.42);
-  background: rgba(239, 68, 68, 0.12);
-  color: #FCA5A5;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  background: rgba(239, 68, 68, 0.10);
+  color: #B91C1C;
   font-size: 11px;
   line-height: 1.4;
+}
+[data-theme="dark"] .dsh-incog-warn,
+.dark .dsh-incog-warn {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.14);
+  color: #FCA5A5;
 }
 .dsh-incog-pop {
   position: fixed;
@@ -267,8 +448,13 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-tertiary, #94A3B8);
 }
 .dsh-incog-badge.on {
-  background: rgba(99, 102, 241, 0.18);
-  color: #818CF8;
+  background: rgba(99, 102, 241, 0.16);
+  color: #4F46E5;
+}
+[data-theme="dark"] .dsh-incog-badge.on,
+.dark .dsh-incog-badge.on {
+  background: rgba(99, 102, 241, 0.22);
+  color: #A5B4FC;
 }
 .dsh-incog-rows {
   display: flex;
@@ -473,16 +659,20 @@ window.__ModuleLoader__.load({
 
     function IncognitoHeaderButton(props) {
       const { sessionId, execute, subscribeUpdates, slotKind = 'utilities' } = props
+      const locale = detectLocale()
+      const tr = createTranslator(locale)
       const initial = getSessionState(sessionId)
       const [open, setOpen] = React.useState(false)
       const [popPos, setPopPos] = React.useState(null)
       const [active, setActive] = React.useState(initial.active)
       const [mode, setMode] = React.useState(initial.mode)
       const [autoEnable, setAutoEnable] = React.useState(hostAutoEnable)
+      const [defaultsState, setDefaultsState] = React.useState({ ...hostDefaults })
       const [busy, setBusy] = React.useState(false)
       const [confirmBurn, setConfirmBurn] = React.useState(false)
       const [notice, setNotice] = React.useState(null)
       const [hostWarning, setHostWarning] = React.useState(null)
+      const [hookState, setHookState] = React.useState(null)
       const wrapRef = React.useRef(null)
       const popRef = React.useRef(null)
       const executeRef = React.useRef(execute)
@@ -491,22 +681,46 @@ window.__ModuleLoader__.load({
       sessionIdRef.current = sessionId
       const slotKindRef = React.useRef(slotKind)
       slotKindRef.current = slotKind
-      const statusInFlightRef = React.useRef(false)
+      const mountedRef = React.useRef(true)
+      const statusInFlightRef = React.useRef(new Set())
+      const statusInFlightCountRef = React.useRef(new Map())
+      const fetchSeqRef = React.useRef(0)
+      const appliedGlobalSeqRef = React.useRef(0)
+      const sessionEpochSeqRef = React.useRef(0)
       const suppressEventsUntilRef = React.useRef(0)
       const lastPassiveSyncRef = React.useRef(0)
 
+      React.useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          mountedRef.current = false
+          sessionEpochSeqRef.current = ++fetchSeqRef.current
+        }
+      }, [])
+
       const applyHostStatusData = React.useCallback(
-        (parsed, forSessionId = sessionIdRef.current, { forceMode = false } = {}) => {
-          if (!parsed) return null
+        (parsed, forSessionId = sessionIdRef.current, { forceMode = false, seq } = {}) => {
+          if (!parsed || !mountedRef.current) return null
+          const isCurrent = forSessionId === sessionIdRef.current
+          if (
+            typeof seq === 'number' &&
+            (seq < appliedGlobalSeqRef.current || seq < sessionEpochSeqRef.current || !isCurrent)
+          ) {
+            return null
+          }
+          if (typeof seq === 'number') {
+            appliedGlobalSeqRef.current = seq
+          }
           if (parsed.defaults) {
             hostDefaults = { ...parsed.defaults }
           }
           if (typeof parsed.autoEnable === 'boolean') {
             hostAutoEnable = parsed.autoEnable
           }
-          const isCurrent = forSessionId === sessionIdRef.current
           if (isCurrent) {
             setHostWarning(parsed.warning || null)
+            setHookState(parsed.hook || null)
+            if (parsed.defaults) setDefaultsState({ ...parsed.defaults })
             if (typeof parsed.autoEnable === 'boolean') setAutoEnable(parsed.autoEnable)
           }
           if (parsed.active === true && parsed.mode) {
@@ -546,29 +760,40 @@ window.__ModuleLoader__.load({
       const fetchHostStatus = React.useCallback(
         async (forSessionId = sessionIdRef.current, opts) => {
           if (!forSessionId) return null
-          if (opts?.passive && (statusInFlightRef.current || Date.now() < suppressEventsUntilRef.current)) {
+          const inFlight = statusInFlightRef.current
+          if (opts?.passive && (inFlight.has(forSessionId) || Date.now() < suppressEventsUntilRef.current)) {
             return null
           }
-          statusInFlightRef.current = true
+          const counts = statusInFlightCountRef.current
+          counts.set(forSessionId, (counts.get(forSessionId) || 0) + 1)
+          inFlight.add(forSessionId)
+          const seq = ++fetchSeqRef.current
+          const applyOpts = opts ? { ...opts, seq } : { seq }
           try {
             // Prefer silent host HTTP API (never writes command/run into the session log).
             const httpRes = await requestHostApi(`/dsh-incognito/api/status?sessionId=${encodeURIComponent(forSessionId)}`)
             if (httpRes.ok && httpRes.data) {
-              return applyHostStatusData(normalizeStatusData(httpRes.data), forSessionId, opts)
+              return applyHostStatusData(normalizeStatusData(httpRes.data), forSessionId, applyOpts)
             }
             // Fallback to slash command ONLY on active sessions (never pollute a blank hero session).
             if (httpRes.unavailable && slotKindRef.current !== 'hero' && typeof executeRef.current === 'function') {
               suppressEventsUntilRef.current = Date.now() + 1800
               const res = await executeRef.current('/incognito status json')
               if (res?.ok && res.value?.kind === 'success') {
-                return applyHostStatus(res.value.text, forSessionId, opts)
+                return applyHostStatus(res.value.text, forSessionId, applyOpts)
               }
             }
             return null
           } catch {
             return null
           } finally {
-            statusInFlightRef.current = false
+            const remaining = (counts.get(forSessionId) || 1) - 1
+            if (remaining <= 0) {
+              counts.delete(forSessionId)
+              inFlight.delete(forSessionId)
+            } else {
+              counts.set(forSessionId, remaining)
+            }
             if (Date.now() < suppressEventsUntilRef.current) {
               suppressEventsUntilRef.current = Date.now() + 1800
             }
@@ -580,10 +805,12 @@ window.__ModuleLoader__.load({
       // Sync local React state & hydrate true host state on mount / session switch
       React.useEffect(() => {
         const targetSessionId = sessionId
+        sessionEpochSeqRef.current = ++fetchSeqRef.current
         const next = getSessionState(targetSessionId)
         setActive(next.active)
         setMode({ ...next.mode })
         setAutoEnable(hostAutoEnable)
+        setDefaultsState({ ...hostDefaults })
         setOpen(false)
         setBusy(false)
         setConfirmBurn(false)
@@ -595,6 +822,7 @@ window.__ModuleLoader__.load({
         })
         return () => {
           cancelled = true
+          sessionEpochSeqRef.current = ++fetchSeqRef.current
         }
       }, [sessionId, fetchHostStatus])
 
@@ -614,14 +842,14 @@ window.__ModuleLoader__.load({
         const syncPassive = () => {
           if (sessionIdRef.current !== sessionId) return
           const now = Date.now()
-          if (statusInFlightRef.current || now < suppressEventsUntilRef.current) return
+          if (statusInFlightRef.current.has(sessionId) || now < suppressEventsUntilRef.current) return
           if (now - lastPassiveSyncRef.current < 3000) return
           if (passiveTimer !== null) clearTimeout(passiveTimer)
           passiveTimer = setTimeout(() => {
             passiveTimer = null
             if (sessionIdRef.current !== sessionId) return
             const t = Date.now()
-            if (statusInFlightRef.current || t < suppressEventsUntilRef.current) return
+            if (statusInFlightRef.current.has(sessionId) || t < suppressEventsUntilRef.current) return
             lastPassiveSyncRef.current = t
             fetchHostStatus(sessionId, { passive: true })
           }, 500)
@@ -640,7 +868,7 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId, subscribeUpdates, fetchHostStatus])
 
-      // Position fixed popover relative to header button; poll via rAF while open to catch pure-position shifts
+      // Position fixed popover relative to header button without a continuous rAF loop
       React.useLayoutEffect(() => {
         if (!open) {
           setPopPos(null)
@@ -666,17 +894,14 @@ window.__ModuleLoader__.load({
         let ro = null
         if (typeof ResizeObserver === 'function') {
           ro = new ResizeObserver(update)
-          if (wrapRef.current) ro.observe(wrapRef.current)
+          if (wrapRef.current) {
+            ro.observe(wrapRef.current)
+            const headerEl = typeof wrapRef.current.closest === 'function' ? wrapRef.current.closest('header') : null
+            if (headerEl) ro.observe(headerEl)
+          }
           if (typeof document !== 'undefined' && document.body) ro.observe(document.body)
         }
-        let rafId = null
-        const tick = () => {
-          update()
-          rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(tick) : null
-        }
-        if (typeof requestAnimationFrame === 'function') {
-          rafId = requestAnimationFrame(tick)
-        }
+        const rafId = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(update) : null
         return () => {
           window.removeEventListener('resize', update)
           window.removeEventListener('scroll', update, true)
@@ -719,28 +944,29 @@ window.__ModuleLoader__.load({
 
       const runCmdFallback = async (line, onSuccess) => {
         const targetSessionId = sessionId
+        const t = createTranslator()
         if (typeof executeRef.current !== 'function') {
-          setNotice({ err: true, text: '无法连接到宿主插件，请确认已重启 DSH。' })
+          setNotice({ err: true, text: t('errNoHost') })
           return
         }
         try {
           const res = await executeRef.current(line)
-          const stillCurrent = sessionIdRef.current === targetSessionId
+          const stillCurrent = mountedRef.current && sessionIdRef.current === targetSessionId
           if (!res?.ok) {
-            if (stillCurrent) setNotice({ err: true, text: res?.error?.message || '命令执行失败' })
+            if (stillCurrent) setNotice({ err: true, text: res?.error?.message || t('errCmdFailed') })
             return
           }
           if (res.value === undefined) {
-            if (stillCurrent) setNotice({ err: true, text: '未找到 /incognito 命令，请确认已重启 DSH。' })
+            if (stillCurrent) setNotice({ err: true, text: t('errNoCmd') })
             return
           }
           if (res.value?.kind === 'error') {
-            if (stillCurrent) setNotice({ err: true, text: res.value.text || '执行出错' })
+            if (stillCurrent) setNotice({ err: true, text: res.value.text || t('errExec') })
             return
           }
           onSuccess(res.value, { targetSessionId, stillCurrent })
         } catch (error) {
-          if (sessionIdRef.current === targetSessionId) {
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) {
             setNotice({ err: true, text: String(error?.message || error) })
           }
         }
@@ -749,6 +975,7 @@ window.__ModuleLoader__.load({
       const onEnable = async () => {
         const targetSessionId = sessionId
         const snapshot = { ...mode }
+        const t = createTranslator()
         setBusy(true)
         setNotice(null)
         try {
@@ -756,39 +983,45 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { sessionId: targetSessionId, ...snapshot },
           })
-          const stillCurrent = sessionIdRef.current === targetSessionId
+          const stillCurrent = mountedRef.current && sessionIdRef.current === targetSessionId
           if (httpRes.unavailable) {
             await runCmdFallback(`/incognito on ${modeArgs(snapshot)}`, (_value, { stillCurrent: sc }) => {
               setSessionState(targetSessionId, { active: true, mode: snapshot, dirty: false })
               if (sc) {
+                appliedGlobalSeqRef.current = ++fetchSeqRef.current
                 setActive(true)
-                setNotice({ err: false, text: '已对本会话生效' })
+                setNotice({ err: false, text: t('msgApplied') })
               }
             })
             return
           }
           if (!httpRes.ok || httpRes.data?.kind === 'error') {
-            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || '开启失败' })
+            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || t('errEnableFailed') })
             return
           }
-          if (httpRes.data?.status) {
-            applyHostStatusData(normalizeStatusData(httpRes.data.status), targetSessionId, { forceMode: true })
+          if (httpRes.data?.status && stillCurrent) {
+            const doneSeq = ++fetchSeqRef.current
+            applyHostStatusData(normalizeStatusData(httpRes.data.status), targetSessionId, { forceMode: true, seq: doneSeq })
           } else {
             setSessionState(targetSessionId, { active: true, mode: snapshot, dirty: false })
-            if (stillCurrent) setActive(true)
+            if (stillCurrent) {
+              appliedGlobalSeqRef.current = ++fetchSeqRef.current
+              setActive(true)
+            }
           }
           if (stillCurrent) {
             const rawText = String(httpRes.data?.text || '')
-            const warnLine = rawText.split('\n').find(l => l.startsWith('警告：'))
-            setNotice(warnLine ? { err: true, text: warnLine } : { err: false, text: '已对本会话生效' })
+            const warnLine = rawText.split('\n').find(l => l.startsWith('警告：') || l.startsWith('Warning:'))
+            setNotice(warnLine ? { err: true, text: warnLine } : { err: false, text: t('msgApplied') })
           }
         } finally {
-          if (sessionIdRef.current === targetSessionId) setBusy(false)
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) setBusy(false)
         }
       }
 
       const executeDisable = async (disableMode, snapshot) => {
         const targetSessionId = sessionId
+        const t = createTranslator()
         const body =
           disableMode === 'burn-off'
             ? { sessionId: targetSessionId, burnAfterRead: false }
@@ -808,35 +1041,43 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body,
           })
-          const stillCurrent = sessionIdRef.current === targetSessionId
+          const stillCurrent = mountedRef.current && sessionIdRef.current === targetSessionId
           if (httpRes.unavailable) {
             await runCmdFallback(cmd, (value, { stillCurrent: sc }) => {
               setSessionState(targetSessionId, { active: false, mode: snapshot, dirty: false })
               if (sc) {
+                appliedGlobalSeqRef.current = ++fetchSeqRef.current
                 setActive(false)
                 setConfirmBurn(false)
-                setNotice({ err: false, text: value?.text || '已退出无痕模式' })
+                setNotice({ err: false, text: value?.text || t('msgExited') })
               }
             })
             return
           }
           if (!httpRes.ok || httpRes.data?.kind === 'error') {
-            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || '退出失败' })
+            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || t('errDisableFailed') })
             return
           }
           setSessionState(targetSessionId, { active: false, mode: snapshot, dirty: false })
           if (stillCurrent) {
+            appliedGlobalSeqRef.current = ++fetchSeqRef.current
+            const statusParsed = normalizeStatusData(httpRes.data?.status)
+            if (statusParsed) {
+              setHostWarning(statusParsed.warning || null)
+              setHookState(statusParsed.hook || null)
+            }
             setActive(false)
             setConfirmBurn(false)
-            setNotice({ err: false, text: httpRes.data?.text || '已退出无痕模式' })
+            setNotice({ err: false, text: httpRes.data?.text || t('msgExited') })
           }
         } finally {
-          if (sessionIdRef.current === targetSessionId) setBusy(false)
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) setBusy(false)
         }
       }
 
       const onDisable = async () => {
         const snapshot = { ...mode }
+        const t = createTranslator()
         if (!snapshot.burnAfterRead) {
           setConfirmBurn(false)
           await executeDisable('burn-off', snapshot)
@@ -855,11 +1096,11 @@ window.__ModuleLoader__.load({
         try {
           hostStatus = await fetchHostStatus(targetSessionId)
         } finally {
-          if (sessionIdRef.current === targetSessionId) setBusy(false)
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) setBusy(false)
         }
-        if (sessionIdRef.current !== targetSessionId) return
+        if (!mountedRef.current || sessionIdRef.current !== targetSessionId) return
         if (hostStatus && hostStatus.active === false) {
-          setNotice({ err: false, text: '当前会话已不在无痕模式。' })
+          setNotice({ err: false, text: t('msgAlreadyOff') })
           return
         }
         if (hostStatus && hostStatus.mode && hostStatus.mode.burnAfterRead === false) {
@@ -869,14 +1110,13 @@ window.__ModuleLoader__.load({
         setConfirmBurn(true)
         setNotice({
           err: true,
-          text: hostStatus
-            ? '宿主已开启阅后即焚：再次点击将退出无痕并永久删除整场会话本地记录（含开启无痕前的全部历史）。'
-            : '无法确认宿主阅后即焚状态（按会删除处理）：再次点击将退出无痕并确认删除。',
+          text: hostStatus ? t('msgConfirmBurnKnown') : t('msgConfirmBurnUnknown'),
         })
       }
 
       const onSaveDefault = async () => {
         const targetSessionId = sessionId
+        const t = createTranslator()
         const snapshot = {
           injectMemory: Boolean(mode.injectMemory),
           writeMemory: Boolean(mode.writeMemory),
@@ -890,7 +1130,7 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: snapshot,
           })
-          const stillCurrent = sessionIdRef.current === targetSessionId
+          const stillCurrent = mountedRef.current && sessionIdRef.current === targetSessionId
           if (httpRes.unavailable) {
             await runCmdFallback(
               `/incognito default ${modeArgs(snapshot)} auto=${snapshot.autoEnableNewSessions ? 'on' : 'off'}`,
@@ -901,13 +1141,17 @@ window.__ModuleLoader__.load({
                   burnAfterRead: snapshot.burnAfterRead,
                 }
                 hostAutoEnable = snapshot.autoEnableNewSessions
-                if (sc) setNotice({ err: false, text: '已保存到本机默认配置（incognito.config.json）' })
+                if (sc) {
+                  appliedGlobalSeqRef.current = ++fetchSeqRef.current
+                  setDefaultsState({ ...hostDefaults })
+                  setNotice({ err: false, text: t('msgSavedDefault') })
+                }
               },
             )
             return
           }
           if (!httpRes.ok || httpRes.data?.kind === 'error') {
-            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || '保存失败' })
+            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || t('errSaveFailed') })
             return
           }
           hostDefaults = {
@@ -916,14 +1160,19 @@ window.__ModuleLoader__.load({
             burnAfterRead: snapshot.burnAfterRead,
           }
           hostAutoEnable = snapshot.autoEnableNewSessions
-          if (stillCurrent) setNotice({ err: false, text: '已保存到本机默认配置（incognito.config.json）' })
+          if (stillCurrent) {
+            appliedGlobalSeqRef.current = ++fetchSeqRef.current
+            setDefaultsState({ ...hostDefaults })
+            setNotice({ err: false, text: t('msgSavedDefault') })
+          }
         } finally {
-          if (sessionIdRef.current === targetSessionId) setBusy(false)
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) setBusy(false)
         }
       }
 
       const onToggleAutoEnable = async () => {
         const targetSessionId = sessionId
+        const t = createTranslator()
         const nextAuto = !autoEnable
         setBusy(true)
         setNotice(null)
@@ -932,49 +1181,63 @@ window.__ModuleLoader__.load({
             method: 'POST',
             body: { autoEnableNewSessions: nextAuto },
           })
-          const stillCurrent = sessionIdRef.current === targetSessionId
+          const stillCurrent = mountedRef.current && sessionIdRef.current === targetSessionId
           if (httpRes.unavailable) {
             await runCmdFallback(`/incognito default auto=${nextAuto ? 'on' : 'off'}`, (_value, { stillCurrent: sc }) => {
               hostAutoEnable = nextAuto
               if (sc) {
+                appliedGlobalSeqRef.current = ++fetchSeqRef.current
                 setAutoEnable(nextAuto)
-                setNotice({ err: false, text: nextAuto ? '已开启：以后新建会话将自动进入无痕' : '已关闭：新建会话需手动点击右上角开启无痕' })
+                setNotice({ err: false, text: nextAuto ? t('msgAutoOn') : t('msgAutoOff') })
               }
             })
             return
           }
           if (!httpRes.ok || httpRes.data?.kind === 'error') {
-            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || '保存失败' })
+            if (stillCurrent) setNotice({ err: true, text: httpRes.data?.text || httpRes.data?.error || t('errSaveFailed') })
             return
           }
           hostAutoEnable = nextAuto
           if (stillCurrent) {
+            appliedGlobalSeqRef.current = ++fetchSeqRef.current
             setAutoEnable(nextAuto)
-            setNotice({ err: false, text: nextAuto ? '已开启：以后新建会话将自动进入无痕' : '已关闭：新建会话需手动点击右上角开启无痕' })
+            setNotice({ err: false, text: nextAuto ? t('msgAutoOn') : t('msgAutoOff') })
           }
         } finally {
-          if (sessionIdRef.current === targetSessionId) setBusy(false)
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) setBusy(false)
         }
       }
 
       const onCheckStatus = async () => {
         const targetSessionId = sessionId
+        const t = createTranslator()
         setBusy(true)
         setNotice(null)
         try {
           const parsed = await fetchHostStatus(targetSessionId, { forceMode: true })
-          if (sessionIdRef.current === targetSessionId) {
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) {
             const summary = parsed
               ? parsed.active
-                ? `已同步：无痕已开启（阅后即焚=${parsed.mode?.burnAfterRead ? '开' : '关'}）`
-                : '已同步：当前会话未开启无痕'
-              : '未能同步宿主状态，请确认已重启 DSH'
+                ? t('msgSyncOn', Boolean(parsed.mode?.burnAfterRead))
+                : t('msgSyncOff')
+              : t('msgSyncFailed')
             setNotice({ err: !parsed, text: summary })
           }
         } finally {
-          if (sessionIdRef.current === targetSessionId) setBusy(false)
+          if (mountedRef.current && sessionIdRef.current === targetSessionId) setBusy(false)
         }
       }
+
+      const hookWarning = computeHookWarning(
+        hookState,
+        { active, mode, autoEnable, defaults: defaultsState },
+        tr,
+      )
+      const activeWarnings = []
+      if (hostWarning?.message) activeWarnings.push({ key: 'host', message: hostWarning.message })
+      if (hookWarning?.message) activeWarnings.push({ key: 'hook', message: hookWarning.message })
+      const hasWarning = activeWarnings.length > 0
+      const combinedWarningText = activeWarnings.map(w => w.message).join(' ')
 
       const switchRow = (key, title, desc) => {
         const checked = Boolean(mode[key])
@@ -1012,7 +1275,7 @@ window.__ModuleLoader__.load({
                 ref: popRef,
                 className: 'dsh-incog-pop',
                 role: 'dialog',
-                'aria-label': '无痕模式设置',
+                'aria-label': tr('dialogAria'),
                 style: {
                   top: `${popPos.top}px`,
                   left: `${popPos.left}px`,
@@ -1023,18 +1286,18 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'dsh-incog-head' },
-                h('span', { className: 'dsh-incog-title' }, h(IncognitoIcon, { size: 15 }), '无痕模式'),
-                h('span', { className: `dsh-incog-badge${active ? ' on' : ''}` }, active ? '本会话已开启' : '未开启'),
+                h('span', { className: 'dsh-incog-title' }, h(IncognitoIcon, { size: 15 }), tr('title')),
+                h('span', { className: `dsh-incog-badge${active ? ' on' : ''}` }, active ? tr('badgeOn') : tr('badgeOff')),
               ),
-              hostWarning
-                ? h('div', { className: 'dsh-incog-warn', role: 'alert' }, hostWarning.message)
-                : null,
+              ...activeWarnings.map(w =>
+                h('div', { key: w.key, className: 'dsh-incog-warn', role: 'alert' }, w.message),
+              ),
               h(
                 'div',
                 { className: 'dsh-incog-rows' },
-                switchRow('injectMemory', '带入历史记忆', '关闭时不注入旧记忆并拦截检索工具'),
-                switchRow('writeMemory', '写入共享记忆', '关闭时不上报 3111 并拦截写入工具'),
-                switchRow('burnAfterRead', '阅后即焚', '开启时关闭/退出将永久删除整场会话（含开启前历史）'),
+                switchRow('injectMemory', tr('injectTitle'), tr('injectDesc')),
+                switchRow('writeMemory', tr('writeTitle'), tr('writeDesc')),
+                switchRow('burnAfterRead', tr('burnTitle'), tr('burnDesc')),
               ),
               h(
                 'div',
@@ -1042,13 +1305,13 @@ window.__ModuleLoader__.load({
                 h(
                   'button',
                   { type: 'button', className: 'dsh-incog-primary', disabled: busy, onClick: onEnable },
-                  active ? '更新本会话开关' : '开启无痕',
+                  active ? tr('btnUpdate') : tr('btnEnable'),
                 ),
                 active
                   ? h(
                       'button',
                       { type: 'button', className: 'dsh-incog-danger', disabled: busy, onClick: onDisable },
-                      confirmBurn ? '确认退出并删除' : '退出无痕',
+                      confirmBurn ? tr('btnConfirmDisable') : tr('btnDisable'),
                     )
                   : null,
               ),
@@ -1067,7 +1330,7 @@ window.__ModuleLoader__.load({
                     }
                   },
                 },
-                h('span', { className: 'dsh-incog-auto-label' }, '新会话默认自动开启无痕'),
+                h('span', { className: 'dsh-incog-auto-label' }, tr('autoEnableLabel')),
                 h('span', { className: `dsh-incog-switch${autoEnable ? ' on' : ''}` }),
               ),
               h(
@@ -1076,12 +1339,12 @@ window.__ModuleLoader__.load({
                 h(
                   'button',
                   { type: 'button', className: 'dsh-incog-link', disabled: busy, onClick: onSaveDefault },
-                  '保存为默认组合',
+                  tr('btnSaveDefault'),
                 ),
                 h(
                   'button',
                   { type: 'button', className: 'dsh-incog-link', disabled: busy, onClick: onCheckStatus },
-                  '刷新宿主状态',
+                  tr('btnRefreshStatus'),
                 ),
               ),
               notice
@@ -1103,18 +1366,18 @@ window.__ModuleLoader__.load({
           {
             type: 'button',
             className: `dsh-incog-btn${active ? ' active' : ''}`,
-            title: hostWarning
-              ? `无痕模式告警：${hostWarning.message}`
+            title: hasWarning
+              ? tr('btnTitleWarn', combinedWarningText)
               : active
-                ? '无痕模式已开启（点击配置或退出）'
-                : '无痕模式',
-            'aria-label': '无痕模式',
+                ? tr('btnTitleActive')
+                : tr('btnTitleIdle'),
+            'aria-label': tr('title'),
             'aria-expanded': open,
             onClick: () => setOpen(v => !v),
           },
           h(IncognitoIcon, { size: 15 }),
-          active ? h('span', null, '无痕中') : null,
-          hostWarning
+          active ? h('span', null, tr('btnActiveLabel')) : null,
+          hasWarning
             ? h('span', { className: 'dsh-incog-dot warn' })
             : active
               ? h('span', { className: 'dsh-incog-dot' })
@@ -1183,19 +1446,59 @@ window.__ModuleLoader__.load({
         measure()
         window.addEventListener('resize', measure)
         let ro = null
+        let observedHeaderEl = null
+        let observedCornerEl = null
+        const syncResizeTargets = () => {
+          if (!ro) return
+          const cornerEl = rootEl.querySelector('[data-conversation-header-corner]')
+          if (cornerEl && cornerEl !== observedCornerEl) {
+            ro.observe(cornerEl)
+            observedCornerEl = cornerEl
+          }
+          const headerEl = rootEl.querySelector('header')
+          if (headerEl && headerEl !== observedHeaderEl) {
+            ro.observe(headerEl)
+            observedHeaderEl = headerEl
+          }
+        }
         if (typeof ResizeObserver === 'function') {
           ro = new ResizeObserver(measure)
           ro.observe(rootEl)
-          const cornerEl = rootEl.querySelector('[data-conversation-header-corner]')
-          if (cornerEl) ro.observe(cornerEl)
-          const headerEl = rootEl.querySelector('header')
-          if (headerEl) ro.observe(headerEl)
+          syncResizeTargets()
         }
         let mo = null
+        const HEADER_MO_OPTS = {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          attributeFilter: ['class', 'style', 'hidden', 'data-incog-slot'],
+        }
+        const ROOT_MO_OPTS = { childList: true, subtree: false }
         if (typeof MutationObserver === 'function') {
-          const headerEl = rootEl.querySelector('header') || rootEl
-          mo = new MutationObserver(measure)
-          mo.observe(headerEl, { childList: true, subtree: true, attributes: true })
+          let observingHeader = null
+          const initialHeader = rootEl.querySelector('header')
+          mo = new MutationObserver(() => {
+            if (!observingHeader || observingHeader.isConnected === false) {
+              const foundHeader = rootEl.querySelector('header')
+              if (foundHeader && foundHeader !== observingHeader) {
+                observingHeader = foundHeader
+                mo.disconnect()
+                mo.observe(foundHeader, HEADER_MO_OPTS)
+              } else if (observingHeader && observingHeader.isConnected === false) {
+                observingHeader = null
+                mo.disconnect()
+                mo.observe(rootEl, ROOT_MO_OPTS)
+              }
+            }
+            syncResizeTargets()
+            measure()
+          })
+          if (initialHeader) {
+            observingHeader = initialHeader
+            mo.observe(initialHeader, HEADER_MO_OPTS)
+          } else {
+            mo.observe(rootEl, ROOT_MO_OPTS)
+          }
         }
         return () => {
           window.removeEventListener('resize', measure)
@@ -1305,6 +1608,9 @@ window.__ModuleLoader__.load({
     exports.inject = inject
     exports.IncognitoHeaderButton = IncognitoHeaderButton
     exports.HeroIncognitoAnchor = HeroIncognitoAnchor
+    exports.buildApiUrl = buildApiUrl
+    exports.computeHookWarning = computeHookWarning
+    exports.detectLocale = detectLocale
     return module.exports
   },
 })

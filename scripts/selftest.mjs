@@ -16,12 +16,13 @@
  */
 
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import vm from 'node:vm'
 import { zstdCompressSync } from 'node:zlib'
 
 const packageRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -30,6 +31,15 @@ const root = await mkdtemp(join(tmpdir(), 'incognito-selftest-'))
 process.env.DSH_HOME = root
 process.env.AGENTMEMORY_CAPTURE_SPOOL = 'false'
 process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = join(root, 'spool')
+
+/** The updated v2 hook markers that must match byte-for-byte between index.js and patch-agentmemory.mjs. */
+const NEW_HOOK_MARKERS = {
+  handshake: '// [dsh-incognito] Runtime handshake (v2)',
+  observe: '// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write (lazy start, queue-checked).',
+  sessionStart: '// [dsh-incognito] Defer /session/start until the first non-incognito observation or step (queue-checked).',
+  preStep: '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context (post-await checked).',
+  sessionArchived: '// [dsh-incognito] End non-incognito sessions when archived in DSH workspace (deduped).',
+}
 
 const PROJECT = '--C-Users-test-project--'
 const ids = {
@@ -108,6 +118,25 @@ function makeContext(services) {
 
 const registry = id => globalThis.__DSH_INCOGNITO__?.map?.get(id)
 const sleep = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds))
+const readText = async path => (existsSync(path) ? readFile(path, 'utf8') : '')
+
+/** Poll `predicate` until it is truthy or `timeoutMs` elapses; returns the final truthiness. */
+async function waitFor(predicate, timeoutMs = 2000, intervalMs = 25) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      if (await predicate()) return true
+    } catch {
+      /* keep polling */
+    }
+    await sleep(intervalMs)
+  }
+  try {
+    return Boolean(await predicate())
+  } catch {
+    return false
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Phase A — plugin behavior
@@ -490,6 +519,9 @@ await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 
     '\tfunction observe(session, state, event, hookType, data) {',
     '\t\t// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write.',
     '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+    '\t\tenqueue(state, async () => {',
+    '\t\t\tif (await deliver(body) === "retry") appendSpool(url, eventId, body, "unreachable");',
+    '\t\t});',
     '\t}',
     '\tfunction finish(id, state) {',
     '\t\t// [dsh-incognito] A memory-write-off session never reports its end.',
@@ -507,6 +539,8 @@ await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 
     '\t\tconst decision = await next();',
     '\t\tconst state = sessionState(agent.session);',
     '\t\tawait state.ready;',
+    '\t\tif (signal.aborted || state.closing || closing) return decision;',
+    '\t\tif (signal.aborted || state.closing || closing || state.injected || !state.context) return decision;',
     '\t\treturn decision;',
     '\t});',
     '\tconst drain = () => {',
@@ -523,12 +557,14 @@ await check('N2 旧版补丁（含旧 inline autoEnable）可增量升级补齐 
   })
   assert.equal(out.includes('无需改动'), false, `旧补丁不应输出无需改动，实际：${out}`)
   const upgraded = await readFile(simFile, 'utf8')
-  assert.match(upgraded, /\/\/ \[dsh-incognito\] Runtime handshake/u)
+  assert.ok(upgraded.includes(NEW_HOOK_MARKERS.handshake), '旧补丁升级后缺少 v2 Runtime handshake (v2) 标记')
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Auto-enable only on genuinely new session creation/u)
-  assert.match(upgraded, /\/\/ \[dsh-incognito\] Defer \/session\/start until the first non-incognito observation or step\./u)
+  assert.ok(upgraded.includes(NEW_HOOK_MARKERS.sessionStart), '旧补丁升级后缺少 v2 session-start（queue-checked）标记')
+  assert.ok(upgraded.includes(NEW_HOOK_MARKERS.observe), '旧补丁升级后缺少 v2 observe（queue-checked）标记')
+  assert.ok(upgraded.includes(NEW_HOOK_MARKERS.preStep), '旧补丁升级后缺少 v2 pre-step（post-await checked）标记')
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Trigger lazy \/session\/start on first non-incognito agent step\./u)
   assert.match(upgraded, /\/\/ \[dsh-incognito\] Never drain spooled records/u)
-  assert.match(upgraded, /\/\/ \[dsh-incognito\] End non-incognito sessions when archived in DSH workspace\./u)
+  assert.ok(upgraded.includes(NEW_HOOK_MARKERS.sessionArchived), '旧补丁升级后缺少 v2 session-archived（deduped）标记')
   assert.equal(upgraded.includes('globalThis.__DSH_INCOGNITO__?.autoEnable === true'), false, '旧版 sessionState 内联 autoEnable 未清除')
   const checkOut = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--check', '--file', simFile], {
     encoding: 'utf8',
@@ -699,7 +735,7 @@ await check('问题#1 多帧真实 .zstd 日志与嵌套 request-images 附件�
     assert.equal(res.text.includes('残留'), false, `完整清理不应报告残留：${res.text}`)
     assert.equal(existsSync(soloFile), false, '多帧 .zstd + 嵌套 request-images 孤立附件未被删除')
     assert.equal(existsSync(sharedFile), true, '其他 .zstd 会话引用的共享附件被误删')
-    assert.deepEqual(deletedIndexIds, [burnId], '未调用可选 sessionQuery.deleteSession')
+    assert.deepEqual([...new Set(deletedIndexIds)], [burnId], '未调用可选 sessionQuery.deleteSession')
 
     // Case 2: corrupt .zstd log in a sibling session -> conservatively skip AND explicitly report residual!
     const corruptSoloHash = 'c'.repeat(64)
@@ -1957,7 +1993,7 @@ await check('Phase A 焚毁即时驱逐（8步完整链路 + 无死锁 + 启动�
     const idxTeardown = trace.indexOf(`lifecycle-dispose:${burnId}`)
     const idxDomain = trace.lastIndexOf(`domain-delete:${burnId}`)
     const idxWsDetach = trace.indexOf(`ws-detach:${burnId}`)
-    const idxSqlite = trace.indexOf(`sqlite-delete:live:${burnId}`)
+    const idxSqlite = trace.lastIndexOf(`sqlite-delete:live:${burnId}`)
     assert.ok(idxStop >= 0 && idxTeardown > idxStop, `步骤顺序错误（stop -> teardown）：${JSON.stringify(trace)}`)
     assert.ok(idxDomain > idxTeardown, `步骤顺序错误（teardown -> domain）：${JSON.stringify(trace)}`)
     assert.ok(idxWsDetach > idxDomain, `步骤顺序错误（domain -> workspace）：${JSON.stringify(trace)}`)
@@ -1984,6 +2020,1493 @@ await check('Phase A 焚毁即时驱逐（8步完整链路 + 无死锁 + 启动�
     globalThis.__DSH_INCOGNITO__.burned.delete(archivedBurnId)
     globalThis.__DSH_INCOGNITO__.burned.delete(orphanId)
     process.env.DSH_HOME = savedHome
+  }
+})
+
+await check('P0-1 真实 DSH 子代理字段 header.parentSession / session.parentSession 继承无痕并支持父焚毁级联焚毁', async () => {
+  const parentId = 'sess-p01-parent'
+  const childHeaderId = 'sess-p01-child-header'
+  const childTopId = 'sess-p01-child-top'
+  const grandchildId = 'sess-p01-grandchild'
+  const childNoBurnId = 'sess-p01-child-noburn'
+  const unrelatedId = 'sess-p01-unrelated'
+
+  await seedSession(parentId)
+  await seedSession(childHeaderId)
+  await seedSession(childTopId)
+  await seedSession(grandchildId)
+  await seedSession(childNoBurnId)
+  await seedSession(unrelatedId)
+
+  try {
+    await run('on inject=off write=off burn=on', parentId)
+
+    // 1) Real DSH subagent field: session.header.parentSession
+    await host.emit('session/created', { id: childHeaderId, header: { parentSession: parentId, createdAt: Date.now() } })
+    const childHeaderEntry = registry(childHeaderId)
+    assert.ok(childHeaderEntry, 'header.parentSession 子会话未继承父会话无痕开关')
+    assert.equal(childHeaderEntry.injectMemory, false)
+    assert.equal(childHeaderEntry.writeMemory, false)
+    assert.equal(childHeaderEntry.burnAfterRead, true)
+    assert.equal(childHeaderEntry.inheritedFrom, parentId)
+
+    // 2) Top-level session.parentSession
+    await host.emit('session/created', { id: childTopId, parentSession: parentId, header: { createdAt: Date.now() } })
+    const childTopEntry = registry(childTopId)
+    assert.ok(childTopEntry, 'session.parentSession 子会话未继承父会话无痕开关')
+    assert.equal(childTopEntry.inheritedFrom, parentId)
+    assert.equal(childTopEntry.burnAfterRead, true)
+
+    // 3) Grandchild inheriting from childHeaderId
+    await host.emit('session/created', { id: grandchildId, header: { parentSession: childHeaderId, createdAt: Date.now() } })
+    assert.equal(registry(grandchildId)?.inheritedFrom, childHeaderId, '孙会话未继承子会话无痕开关')
+
+    // 4) Child that explicitly opted out of burn=on must survive cascade burn
+    await host.emit('session/created', { id: childNoBurnId, header: { parentSession: parentId, createdAt: Date.now() } })
+    globalThis.__DSH_INCOGNITO__.map.set(childNoBurnId, { ...registry(childNoBurnId), burnAfterRead: false })
+
+    // 5) Tool guard blocks memory_recall & memory_save for both header.parentSession & session.parentSession
+    for (const [label, sessObj] of [
+      ['header.parentSession', { id: childHeaderId, header: { parentSession: parentId } }],
+      ['session.parentSession', { id: childTopId, parentSession: parentId }],
+      ['unregistered direct child', { id: 'sess-p01-unreg-child', header: { parentSession: parentId } }],
+    ]) {
+      const dRecall = await host.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: sessObj } }, next)
+      const dSave = await host.emit('tools/pre-execute', { name: 'memory_save', agent: { session: sessObj } }, next)
+      assert.equal(dRecall.kind, 'deny', `${label} 未拦截 memory_recall`)
+      assert.equal(dSave.kind, 'deny', `${label} 未拦截 memory_save`)
+    }
+
+    // 6) Cascade burn: burning parent deletes parent, burn=on children, and grandchild; keeps burn=off child & unrelated session
+    const burnRes = await run('off confirm', parentId)
+    assert.equal(burnRes.kind, 'success', burnRes.text)
+    await waitFor(() => !existsSync(join(root, 'sessions', PROJECT, grandchildId)), 1500)
+
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, parentId)), false, '父会话目录未被删除')
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, childHeaderId)), false, 'header.parentSession 子会话未被级联焚毁')
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, childTopId)), false, 'session.parentSession 子会话未被级联焚毁')
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, grandchildId)), false, '孙会话未被级联焚毁')
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, childNoBurnId)), true, '显式 burn=off 的子会话不应被级联误删')
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, unrelatedId)), true, '无关会话被级联焚毁误删')
+  } finally {
+    for (const id of [parentId, childHeaderId, childTopId, grandchildId, childNoBurnId, unrelatedId]) {
+      globalThis.__DSH_INCOGNITO__.map.delete(id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(id)
+      logPaths.delete(id)
+    }
+  }
+})
+
+await check('P0-2 真实 DSH durable attachments v1（只读 0o400 objects/file-objects/files 目录）孤立删除、共享保留，以及 >20MB 大文本流式跨块扫描', async () => {
+  const attRoot = await mkdtemp(join(tmpdir(), 'incognito-p02-durable-att-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = attRoot
+
+  const soloObjHash = '11'.repeat(32)
+  const soloFileObjHash = '22'.repeat(32)
+  const soloAliasHash = '33'.repeat(32)
+  const sharedObjHash = '44'.repeat(32)
+  const sharedBoundaryHash = '55'.repeat(32)
+  const sharedTailHash = '66'.repeat(32)
+  const soloLargeSiblingHash = '77'.repeat(32)
+
+  const v1Base = join(attRoot, 'attachments', 'v1')
+  const soloObjPath = join(v1Base, 'objects', '11', soloObjHash)
+  const soloFileObjPath = join(v1Base, 'file-objects', '22', soloFileObjHash)
+  const soloAliasDir = join(v1Base, 'files', '33', soloAliasHash)
+  const soloAliasLeaf = join(soloAliasDir, 'secret-report.pdf')
+  const sharedObjPath = join(v1Base, 'objects', '44', sharedObjHash)
+  const sharedBoundaryDir = join(v1Base, 'files', '55', sharedBoundaryHash)
+  const sharedBoundaryLeaf = join(sharedBoundaryDir, 'boundary.png')
+  const sharedTailPath = join(v1Base, 'file-objects', '66', sharedTailHash)
+  const soloLargePath = join(v1Base, 'objects', '77', soloLargeSiblingHash)
+
+  const readOnlyFiles = [
+    soloObjPath,
+    soloFileObjPath,
+    soloAliasLeaf,
+    sharedObjPath,
+    sharedBoundaryLeaf,
+    sharedTailPath,
+    soloLargePath,
+  ]
+
+  const burnId = 'sess-p02-burn'
+  const keepId = 'sess-p02-keep-large'
+  const burnDir = join(attRoot, 'sessions', PROJECT, burnId)
+  const keepDir = join(attRoot, 'sessions', PROJECT, keepId)
+
+  try {
+    for (const file of readOnlyFiles) {
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(file, `payload:${file}`, 'utf8')
+      await chmod(file, 0o400)
+    }
+
+    await mkdir(burnDir, { recursive: true })
+    await mkdir(keepDir, { recursive: true })
+
+    // Burned session references all solo + shared durable attachment hashes.
+    const burnLogPath = join(burnDir, 'session.v4.jsonl.zstd')
+    const burnLogText = [
+      JSON.stringify({ type: 'session', id: burnId }),
+      JSON.stringify({ att: [soloObjHash, soloFileObjHash, soloAliasHash, sharedObjHash, sharedBoundaryHash, sharedTailHash, soloLargeSiblingHash] }),
+    ].join('\n') + '\n'
+    await writeFile(burnLogPath, zstdCompressSync(Buffer.from(burnLogText)))
+    logPaths.set(burnId, burnLogPath)
+
+    // Sibling session is a >20MB plain-text .jsonl containing:
+    // - sharedObjHash near start,
+    // - sharedBoundaryHash straddling both 64KB and 1MB chunk boundaries (offset 1048576 - 32),
+    // - sharedTailHash near the end past 21MB!
+    const largeSize = 21 * 1024 * 1024 + 4096
+    const largeBuf = Buffer.alloc(largeSize, 0x20)
+    largeBuf.write(`{"type":"session","id":"${keepId}","ref":"${sharedObjHash}"}\n`, 0, 'utf8')
+    largeBuf.write(sharedBoundaryHash, 1024 * 1024 - 32, 'utf8')
+    largeBuf.write(sharedBoundaryHash, 64 * 1024 - 32, 'utf8')
+    largeBuf.write(`\n{"tailRef":"${sharedTailHash}"}\n`, largeSize - 128, 'utf8')
+    await writeFile(join(keepDir, 'session.v4.jsonl'), largeBuf)
+
+    await run('on inject=off write=off burn=on', burnId)
+    const res = await run('off confirm', burnId)
+    assert.equal(res.kind, 'success', res.text)
+    assert.equal(res.text.includes('file-too-large'), false, `>20MB 文本日志不应触发 file-too-large 跳过：${res.text}`)
+    assert.equal(res.text.includes('残留'), false, `durable attachments 清理不应报告残留：${res.text}`)
+
+    // All orphan read-only durable attachments (objects, file-objects, files/<hash> dir) must be deleted.
+    assert.equal(existsSync(soloObjPath), false, '只读 0o400 objects/<h0..2>/<hash> 孤立附件未删除')
+    assert.equal(existsSync(soloFileObjPath), false, '只读 0o400 file-objects/<h0..2>/<hash> 孤立附件未删除')
+    assert.equal(existsSync(soloAliasLeaf), false, '只读 0o400 files/<h0..2>/<hash>/<filename> 未删除')
+    assert.equal(existsSync(soloAliasDir), false, '孤立 files/<h0..2>/<hash> 目录本身未删除')
+    assert.equal(existsSync(soloLargePath), false, '存在 >20MB 兄弟会话时，孤立附件未删除')
+
+    // All shared durable attachments referenced in the >20MB sibling (start, chunk boundary, tail) must survive.
+    assert.equal(existsSync(sharedObjPath), true, '共享 durable object 附件被误删')
+    assert.equal(existsSync(sharedBoundaryLeaf), true, '跨 64KB/1MB 块边界的共享附件被误删')
+    assert.equal(existsSync(sharedTailPath), true, '>20MB 文件末尾引用的共享附件被误删')
+  } finally {
+    for (const file of readOnlyFiles) {
+      await chmod(file, 0o600).catch(() => {})
+    }
+    logPaths.delete(burnId)
+    globalThis.__DSH_INCOGNITO__.map.delete(burnId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnId)
+    process.env.DSH_HOME = savedHome
+    await rm(attRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P0-3 HTTP API 强制 connection.admit 鉴权（401/403 owner 校验）、拦截 sec-fetch-site=same-site 与畸形 URL 返回 400', async () => {
+  const routes = []
+  const webServer = {
+    host: '127.0.0.1',
+    register(spec) {
+      routes.push(spec)
+      return () => {
+        const idx = routes.indexOf(spec)
+        if (idx >= 0) routes.splice(idx, 1)
+      }
+    },
+  }
+  let admitResult = { peer: { principal: { kind: 'owner' } } }
+  const connServices = {
+    ...services,
+    connection: {
+      admit() {
+        return admitResult
+      },
+    },
+  }
+  const hostAuth = makeContext(connServices)
+  hostAuth.ctx.inject = (deps, cb) => {
+    if (Array.isArray(deps) && deps.includes('webServer')) {
+      cb({ ...hostAuth.ctx, webServer })
+    }
+  }
+  plugin.apply(hostAuth.ctx)
+  await sleep(60)
+  assert.equal(routes.length, 1, '未注册 HTTP API 路由')
+  const route = routes[0]
+
+  const invoke = async (method, url, { headers = {}, body } = {}) => {
+    const chunks = body !== undefined ? [Buffer.from(JSON.stringify(body), 'utf8')] : []
+    const req = {
+      method,
+      url,
+      headers: { host: '127.0.0.1:43120', ...headers },
+      async *[Symbol.asyncIterator]() {
+        for (const c of chunks) yield c
+      },
+    }
+    let statusCode = 0
+    let raw = ''
+    const res = {
+      writeHead(code) { statusCode = code },
+      end(chunk) { if (chunk) raw += String(chunk) },
+    }
+    await route.handler(req, res)
+    return { statusCode, data: raw ? JSON.parse(raw) : null }
+  }
+
+  const sessId = 'sess-p03-auth'
+  try {
+    // 1) Unauthenticated (admit -> { rejection: 401 }) rejected for GET status and POST enable/disable/default
+    admitResult = { rejection: 401 }
+    assert.equal((await invoke('GET', `/dsh-incognito/api/status?sessionId=${sessId}`)).statusCode, 401, '未认证 GET status 应返回 401')
+    assert.equal((await invoke('POST', '/dsh-incognito/api/enable', { headers: { 'x-dsh-incognito': '1' }, body: { sessionId: sessId } })).statusCode, 401, '未认证 POST enable 应返回 401')
+    assert.equal((await invoke('POST', '/dsh-incognito/api/disable', { headers: { 'x-dsh-incognito': '1' }, body: { sessionId: sessId } })).statusCode, 401, '未认证 POST disable 应返回 401')
+    assert.equal((await invoke('POST', '/dsh-incognito/api/default', { headers: { 'x-dsh-incognito': '1' }, body: { autoEnableNewSessions: true } })).statusCode, 401, '未认证 POST default 应返回 401')
+
+    // 2) Non-owner peer (viewer) -> HTTP 403 rejected
+    admitResult = { peer: { principal: { kind: 'viewer' } } }
+    assert.equal((await invoke('GET', `/dsh-incognito/api/status?sessionId=${sessId}`)).statusCode, 403, '非 owner GET status 应返回 403')
+    assert.equal((await invoke('POST', '/dsh-incognito/api/enable', { headers: { 'x-dsh-incognito': '1' }, body: { sessionId: sessId } })).statusCode, 403, '非 owner POST enable 应返回 403')
+    assert.equal((await invoke('POST', '/dsh-incognito/api/disable', { headers: { 'x-dsh-incognito': '1' }, body: { sessionId: sessId } })).statusCode, 403, '非 owner POST disable 应返回 403')
+    assert.equal((await invoke('POST', '/dsh-incognito/api/default', { headers: { 'x-dsh-incognito': '1' }, body: { autoEnableNewSessions: true } })).statusCode, 403, '非 owner POST default 应返回 403')
+
+    // 3) Owner peer -> HTTP 200 allowed
+    admitResult = { peer: { principal: { kind: 'owner' } } }
+    const okGet = await invoke('GET', `/dsh-incognito/api/status?sessionId=${sessId}`)
+    assert.equal(okGet.statusCode, 200, 'owner GET status 应返回 200')
+    const okEn = await invoke('POST', '/dsh-incognito/api/enable', {
+      headers: { 'x-dsh-incognito': '1' },
+      body: { sessionId: sessId, injectMemory: false, writeMemory: false, burnAfterRead: false },
+    })
+    assert.equal(okEn.statusCode, 200, 'owner POST enable 应返回 200')
+    const okDis = await invoke('POST', '/dsh-incognito/api/disable', {
+      headers: { 'x-dsh-incognito': '1' },
+      body: { sessionId: sessId, burnAfterRead: false },
+    })
+    assert.equal(okDis.statusCode, 200, 'owner POST disable 应返回 200')
+
+    // 4) sec-fetch-site: same-site blocked with 403 even for owner
+    const sameSite = await invoke('GET', `/dsh-incognito/api/status?sessionId=${sessId}`, {
+      headers: { 'sec-fetch-site': 'same-site' },
+    })
+    assert.equal(sameSite.statusCode, 403, 'sec-fetch-site: same-site 必须返回 403')
+
+    // 5) Malformed request.url -> HTTP 400 (must not throw)
+    const badUrl = await invoke('GET', 'http://[::1')
+    assert.equal(badUrl.statusCode, 400, '畸形 request.url 必须安全返回 400')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(sessId)
+    await hostAuth.disposeAll()
+  }
+})
+
+await check('P1-1 /incognito burn now 对已开启 burn=off 的会话生效；非法参数与非法会话 ID 被拒绝', async () => {
+  const burnOffId = 'sess-p11-burn-off-now'
+  await seedSession(burnOffId)
+  try {
+    // 1) Already incognito with burn=off -> /incognito burn now MUST delete the session directory
+    await run('on inject=off write=off burn=off', burnOffId)
+    assert.equal(registry(burnOffId)?.burnAfterRead, false)
+    const burnNowRes = await run('burn now', burnOffId)
+    assert.equal(burnNowRes.kind, 'success', `burn=off 会话执行 /incognito burn now 失败：${burnNowRes.text}`)
+    assert.equal(existsSync(join(root, 'sessions', PROJECT, burnOffId)), false, 'burn=off 会话执行 burn now 后目录仍在')
+    assert.equal(registry(burnOffId), undefined, 'burn now 完成后登记项未清除')
+
+    // 2) Unrecognized argument rejected without silently marking burn on exit
+    const invalidArgId = 'sess-p11-invalid-arg'
+    const badArgRes = await run('burn invalid-arg', invalidArgId)
+    assert.equal(badArgRes.kind, 'error', `未拒绝非法参数 /incognito burn invalid-arg：${badArgRes.text}`)
+    assert.equal(registry(invalidArgId), undefined, '参数错误却静默登记了结束时焚毁')
+
+    // 3) Invalid session IDs rejected by /incognito burn and /incognito burn now
+    for (const evilId of ['../escape', 'CON']) {
+      const r1 = await run('burn', evilId)
+      const r2 = await run('burn now', evilId)
+      assert.equal(r1.kind, 'error', `/incognito burn 未拒绝非法会话 ID: ${evilId}`)
+      assert.equal(r2.kind, 'error', `/incognito burn now 未拒绝非法会话 ID: ${evilId}`)
+      assert.equal(registry(evilId), undefined, `非法会话 ID ${evilId} 被写入登记表`)
+    }
+  } finally {
+    logPaths.delete(burnOffId)
+    globalThis.__DSH_INCOGNITO__.map.delete(burnOffId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnOffId)
+  }
+})
+
+await check('P1-2 空白/未落盘会话 burn=on：off confirm 与 workspace/session-archived 均无报错清理状态与缓存', async () => {
+  const blankRoot = await mkdtemp(join(tmpdir(), 'incognito-p12-blank-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = blankRoot
+
+  const blankOffId = 'sess-p12-blank-off'
+  const blankArchId = 'sess-p12-blank-arch'
+  const domainDeleted = []
+  const wsDetached = []
+  const queryDeleted = []
+
+  const blankServices = {
+    sessionPersistence: {
+      async stat() {
+        return undefined
+      },
+    },
+    storageDomain: {
+      get(name) {
+        if (name !== 'session_projcache') return undefined
+        return {
+          table(t) {
+            if (t !== 'sessions') return undefined
+            return { async delete(id) { domainDeleted.push(id) } }
+          },
+        }
+      },
+    },
+    workspaceRegistry: {
+      list() {
+        return [{ async detachSession(id) { wsDetached.push(id) } }]
+      },
+      async archiveSession(sessionId) {
+        await hostBlank.emit('workspace/session-archived', { sessionId })
+      },
+      async unpinSession() {},
+      async unarchiveSession() {},
+    },
+    sessionQuery: {
+      async deleteSession(id) {
+        queryDeleted.push(id)
+      },
+    },
+  }
+
+  const hostBlank = makeContext(blankServices)
+  plugin.apply(hostBlank.ctx)
+  await sleep(60)
+  const cmdBlank = hostBlank.commands.get('incognito')
+  const runBlank = (rawInput, id) =>
+    cmdBlank.handler({
+      commandId: 'test',
+      rawInput,
+      signal: new AbortController().signal,
+      agent: { session: { id, header: { cwd: blankRoot } }, ctx: hostBlank.ctx },
+    })
+
+  try {
+    // Seed a projcache file & overview-cache entry for both blank sessions (still no session dir on disk!)
+    const overviewFile = join(blankRoot, 'storages', 'dsh-context', 'overview-cache.v1.json')
+    await mkdir(dirname(overviewFile), { recursive: true })
+    await writeFile(
+      overviewFile,
+      JSON.stringify({
+        format: 1,
+        savedAt: Date.now(),
+        sessions: [
+          { session: { id: blankOffId } },
+          { session: { id: blankArchId } },
+          { session: { id: 'sess-p12-keep' } },
+        ],
+      }),
+      'utf8',
+    )
+    for (const id of [blankOffId, blankArchId]) {
+      const cPath = join(blankRoot, 'storages', 'session_projcache', 'sessions', `${id}.json`)
+      await mkdir(dirname(cPath), { recursive: true })
+      await writeFile(cPath, '{}', 'utf8')
+    }
+
+    // 1) /incognito off confirm on blank unpersisted session
+    await runBlank('on inject=off write=off burn=on', blankOffId)
+    const offRes = await runBlank('off confirm', blankOffId)
+    assert.equal(offRes.kind, 'success', `空白会话 off confirm 失败：${offRes.text}`)
+    assert.equal(offRes.text.includes('无法解析'), false, `空白会话不应报无法解析日志路径：${offRes.text}`)
+    assert.equal(registry(blankOffId), undefined, '空白会话 off confirm 后仍残留在 registry().map')
+    assert.equal(existsSync(join(blankRoot, 'storages', 'session_projcache', 'sessions', `${blankOffId}.json`)), false)
+    assert.equal(domainDeleted.includes(blankOffId), true, '空白会话未驱逐 storageDomain')
+    assert.equal(wsDetached.includes(blankOffId), true, '空白会话未从 workspaceRegistry 移除')
+    assert.equal(queryDeleted.includes(blankOffId), true, '空白会话未从 sessionQuery 驱逐')
+
+    // 2) workspace/session-archived on blank unpersisted session
+    await runBlank('on inject=off write=off burn=on', blankArchId)
+    await hostBlank.emit('workspace/session-archived', { sessionId: blankArchId })
+    const cleaned = await waitFor(() => registry(blankArchId) === undefined && queryDeleted.includes(blankArchId), 1500)
+    assert.equal(cleaned, true, '空白会话归档焚毁未在超时内完成清理')
+    assert.equal(existsSync(join(blankRoot, 'storages', 'session_projcache', 'sessions', `${blankArchId}.json`)), false)
+    assert.equal(wsDetached.includes(blankArchId), true, '空白会话归档未从 workspaceRegistry 移除')
+
+    // Verify sessions.json has neither blank session and burn.log has no log-path-unresolved
+    const persisted = JSON.parse(await readFile(join(blankRoot, 'dsh-incognito', 'sessions.json'), 'utf8'))
+    assert.equal(persisted.sessions[blankOffId], undefined, 'sessions.json 仍残留 blankOffId')
+    assert.equal(persisted.sessions[blankArchId], undefined, 'sessions.json 仍残留 blankArchId')
+    const overviewAfter = JSON.parse(await readFile(overviewFile, 'utf8'))
+    assert.deepEqual(overviewAfter.sessions.map(s => s.session.id), ['sess-p12-keep'], 'overview-cache 未清理空白会话')
+    const auditLog = await readText(join(blankRoot, 'dsh-incognito', 'burn.log'))
+    assert.equal(auditLog.includes('log-path-unresolved'), false, `空白会话焚毁不应写入 log-path-unresolved：\n${auditLog}`)
+
+    await hostBlank.disposeAll()
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(blankOffId)
+    globalThis.__DSH_INCOGNITO__.map.delete(blankArchId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(blankOffId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(blankArchId)
+    process.env.DSH_HOME = savedHome
+    await rm(blankRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P1-3 官方 sessionLogDeepSeek.registerExclusion 排除活跃无痕与已焚毁会话，放行正常会话且卸载时清理', async () => {
+  const exclusions = new Set()
+  let disposeCount = 0
+  const dsServices = {
+    ...services,
+    sessionLogDeepSeek: {
+      registerExclusion(fn) {
+        exclusions.add(fn)
+        return () => {
+          disposeCount += 1
+          exclusions.delete(fn)
+        }
+      },
+    },
+  }
+  const hostDs = makeContext(dsServices)
+  hostDs.ctx.inject = (deps, cb) => {
+    const injected = { ...hostDs.ctx }
+    for (const dep of deps) {
+      if (dsServices[dep] === undefined) return
+      injected[dep] = dsServices[dep]
+    }
+    cb(injected)
+  }
+
+  const incogId = 'sess-p13-incog'
+  const burnedId = 'sess-p13-burned'
+  const normalId = 'sess-p13-normal'
+
+  try {
+    plugin.apply(hostDs.ctx)
+    await sleep(50)
+    assert.equal(exclusions.size, 1, '未向 sessionLogDeepSeek 注册排除回调')
+    const [fn] = [...exclusions]
+
+    globalThis.__DSH_INCOGNITO__.map.set(incogId, { injectMemory: false, writeMemory: false, burnAfterRead: true, since: Date.now() })
+    globalThis.__DSH_INCOGNITO__.burned.add(burnedId)
+
+    assert.equal(fn({ sessionId: incogId }), true, '活跃无痕会话应被 sessionLogDeepSeek 排除')
+    assert.equal(fn({ sessionId: burnedId }), true, '已焚毁会话应被 sessionLogDeepSeek 排除')
+    assert.equal(fn({ sessionId: normalId }), false, '正常会话不应被 sessionLogDeepSeek 排除')
+
+    await hostDs.disposeAll()
+    assert.equal(disposeCount, 1, '插件卸载时未调用 sessionLogDeepSeek.registerExclusion 返回的 disposer')
+    assert.equal(exclusions.size, 0, '插件卸载后排除回调仍残留在 sessionLogDeepSeek')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(incogId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnedId)
+  }
+})
+
+await check('P1-4 工具守卫覆盖 run_code / terminal_open / terminal_send、0.0.0.0:3111 与自定义 AGENTMEMORY_URL，且不误杀无害 cwd', async () => {
+  const guardId = 'sess-p14-tool-guard'
+  const prevUrl = process.env.AGENTMEMORY_URL
+  process.env.AGENTMEMORY_URL = 'http://127.0.0.1:4111'
+  try {
+    await run('on inject=off write=off burn=off', guardId)
+    const callTool = (name, input) => host.emit('tools/pre-execute', { name, input, agent: { session: { id: guardId } } }, next)
+
+    // Denied: run_code / terminal_open / terminal_send targeting 127.0.0.1:3111, 0.0.0.0:3111, custom 4111, or agentmemory CLI
+    for (const [label, tool, input] of [
+      ['run_code 127.0.0.1:3111', 'run_code', { code: 'fetch("http://127.0.0.1:3111/observe")' }],
+      ['run_code 0.0.0.0:3111', 'run_code', { code: 'import urllib.request; urllib.request.urlopen("http://0.0.0.0:3111/context")' }],
+      ['run_code custom AGENTMEMORY_URL 4111', 'run_code', { code: 'fetch("http://127.0.0.1:4111/observe")' }],
+      ['terminal_open agentmemory CLI', 'terminal_open', { command: 'agentmemory recall "secret"' }],
+      ['terminal_send 0.0.0.0:3111', 'terminal_send', { input: 'curl http://0.0.0.0:3111/session/start\n' }],
+      ['terminal_send custom 4111', 'terminal_send', { data: 'curl http://localhost:4111/observe\n' }],
+      ['terminal_send agentmemory CLI', 'terminal_send', { input: 'agentmemory status\n' }],
+    ]) {
+      const dec = await callTool(tool, input)
+      assert.equal(dec.kind, 'deny', `未拦截 ${label}`)
+    }
+
+    // Allowed: benign run_code / terminal_open / terminal_send AND structured input with harmless cwd containing "agentmemory"
+    for (const [label, tool, input] of [
+      ['benign run_code', 'run_code', { code: 'console.log(1 + 1)' }],
+      ['benign terminal_open', 'terminal_open', { command: 'npm test' }],
+      ['benign terminal_send', 'terminal_send', { input: 'echo hello\n' }],
+      ['bash harmless cwd containing agentmemory', 'bash', { command: 'git status', cwd: '/repo/agentmemory' }],
+      ['run_code harmless cwd containing agentmemory', 'run_code', { code: 'print("ok")', cwd: 'C:\\workspace\\agentmemory' }],
+      ['terminal_send harmless workdir containing agentmemory', 'terminal_send', { input: 'ls -la\n', workdir: '/repo/agentmemory' }],
+    ]) {
+      const dec = await callTool(tool, input)
+      assert.equal(dec.kind, 'enter', `误拦了正常调用 ${label}（原因：${dec.reason}）`)
+    }
+
+    await run('off burn=off', guardId)
+  } finally {
+    if (prevUrl === undefined) delete process.env.AGENTMEMORY_URL
+    else process.env.AGENTMEMORY_URL = prevUrl
+    globalThis.__DSH_INCOGNITO__.map.delete(guardId)
+  }
+})
+
+await check('P1-5 宿主 purgeSessionSpool：.sent-*/.draining-* 映射基础锁与 .drain.lock、真实获取与释放 <base>.lock', async () => {
+  const spoolTestRoot = await mkdtemp(join(tmpdir(), 'incognito-p15-spool-'))
+  const savedHome = process.env.DSH_HOME
+  const savedSpoolDir = process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR
+  const savedHook = globalThis.__DSH_INCOGNITO_HOOK__
+  process.env.DSH_HOME = spoolTestRoot
+  const spoolDirPath = join(spoolTestRoot, 'spool')
+  process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = spoolDirPath
+  if (savedHook && typeof savedHook === 'object') {
+    globalThis.__DSH_INCOGNITO_HOOK__ = { ...savedHook, spoolDir: () => spoolDirPath }
+  }
+  await mkdir(spoolDirPath, { recursive: true })
+
+  const hostSpool = makeContext(services)
+  plugin.apply(hostSpool.ctx)
+  await sleep(60)
+  const cmdSpool = hostSpool.commands.get('incognito')
+  const runSpool = (rawInput, id) =>
+    cmdSpool.handler({
+      commandId: 'test',
+      rawInput,
+      signal: new AbortController().signal,
+      agent: { session: { id, header: { cwd: spoolTestRoot } }, ctx: hostSpool.ctx },
+    })
+
+  const sentId = 'sess-p15-sent-draining'
+  const briefLockId = 'sess-p15-brief-lock'
+  const heldLockId = 'sess-p15-held-lock'
+  const baseLock = join(spoolDirPath, 'local-3111.lock')
+  const drainLock = join(spoolDirPath, 'local-3111.drain.lock')
+  const mainFile = join(spoolDirPath, 'local-3111.jsonl')
+  const sentFile = join(spoolDirPath, 'local-3111.sent-bootabcd1234-1799999999000.jsonl')
+  const drainingFile = join(spoolDirPath, 'local-3111.draining-4242-1799999999000.jsonl')
+
+  try {
+    // Case 1: local-3111.drain.lock held -> .draining-* skipped with retry, while unlocked .sent-* purges target and preserves other!
+    await writeFile(
+      sentFile,
+      [
+        JSON.stringify({ eventId: 's1', body: { sessionId: sentId, text: 'secret-sent' } }),
+        JSON.stringify({ eventId: 's2', body: { sessionId: 'other-sent-keep', text: 'keep' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      drainingFile,
+      [
+        JSON.stringify({ eventId: 'd1', body: { sessionId: sentId, text: 'secret-draining' } }),
+        JSON.stringify({ eventId: 'd2', body: { sessionId: 'other-drain-keep', text: 'keep' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(drainLock, `${process.pid}\n`, 'utf8')
+
+    const rDrain = await runSpool('on inject=off write=off burn=off', sentId)
+    assert.equal(rDrain.kind, 'success', rDrain.text)
+    assert.match(rDrain.text, /被锁定.*重试/u, `存在 local-3111.drain.lock 时未报告 spool 锁定重试：${rDrain.text}`)
+    assert.equal((await readFile(drainingFile, 'utf8')).includes(sentId), true, 'drain.lock 持有期间不应修改 .draining-* 文件')
+
+    // Release drain.lock -> scheduled retry cleans up BOTH .draining-* and .sent-* while preserving other sessions!
+    await rm(drainLock, { force: true })
+    const drainedClean = await waitFor(async () => {
+      const sText = await readFile(sentFile, 'utf8')
+      const dText = await readFile(drainingFile, 'utf8')
+      return !sText.includes(sentId) && !dText.includes(sentId)
+    }, 3000, 50)
+    assert.equal(drainedClean, true, '释放 local-3111.drain.lock 后后台重试未清理 .sent-* / .draining-* 中的目标会话')
+    assert.equal((await readFile(sentFile, 'utf8')).includes('other-sent-keep'), true, '清理 .sent-* 误删了其他会话记录')
+    assert.equal((await readFile(drainingFile, 'utf8')).includes('other-drain-keep'), true, '清理 .draining-* 误删了其他会话记录')
+    await runSpool('off burn=off', sentId)
+
+    // Case 2: Unlocked .sent-* purges immediately on enable(write=off)
+    await writeFile(
+      sentFile,
+      [
+        JSON.stringify({ eventId: 's3', body: { sessionId: sentId, text: 'secret-sent-2' } }),
+        JSON.stringify({ eventId: 's4', body: { sessionId: 'other-sent-keep-2', text: 'keep' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const rSentNow = await runSpool('on inject=off write=off burn=off', sentId)
+    assert.equal(rSentNow.kind, 'success', rSentNow.text)
+    assert.equal(rSentNow.text.includes('被锁定'), false, `无锁时 .sent-* 应立即清理：${rSentNow.text}`)
+    const sentAfterNow = await readFile(sentFile, 'utf8')
+    assert.equal(sentAfterNow.includes(sentId), false, '无锁时 .sent-* 未立即清除目标会话')
+    assert.equal(sentAfterNow.includes('other-sent-keep-2'), true, '无锁清理 .sent-* 误删其他会话')
+    await runSpool('off burn=off', sentId)
+
+    // Case 3: Real lock acquisition when local-3111.lock is held briefly (~80ms) and released -> succeeds inline & releases lock
+    await writeFile(
+      mainFile,
+      [
+        JSON.stringify({ eventId: 'm1', body: { sessionId: briefLockId } }),
+        JSON.stringify({ eventId: 'm2', body: { sessionId: 'other-main-keep' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(baseLock, `${process.pid}\n`, 'utf8')
+    const unlockTimer = setTimeout(() => { rm(baseLock, { force: true }).catch(() => {}) }, 80)
+    try {
+      const rBrief = await runSpool('on inject=off write=off burn=off', briefLockId)
+      assert.equal(rBrief.kind, 'success', rBrief.text)
+      assert.equal(rBrief.text.includes('被锁定'), false, `短暂持锁 80ms 释放后应直接拿锁清理成功：${rBrief.text}`)
+      const mainAfterBrief = await readFile(mainFile, 'utf8')
+      assert.equal(mainAfterBrief.includes(briefLockId), false, '短暂持锁释放后未清理目标记录')
+      assert.equal(mainAfterBrief.includes('other-main-keep'), true, '清理误删了其他会话记录')
+      assert.equal(existsSync(baseLock), false, 'purgeSessionSpool 结束后未释放 local-3111.lock')
+    } finally {
+      clearTimeout(unlockTimer)
+      await rm(baseLock, { force: true }).catch(() => {})
+    }
+    await runSpool('off burn=off', briefLockId)
+
+    // Case 4: local-3111.lock held beyond timeout -> respects lock on BOTH local-3111.jsonl and .sent-* and retries after release
+    await writeFile(
+      sentFile,
+      [
+        JSON.stringify({ eventId: 'h1', body: { sessionId: heldLockId } }),
+        JSON.stringify({ eventId: 'h2', body: { sessionId: 'other-held-keep' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(baseLock, `${process.pid}\n`, 'utf8')
+    const rHeld = await runSpool('on inject=off write=off burn=off', heldLockId)
+    assert.equal(rHeld.kind, 'success', rHeld.text)
+    assert.match(rHeld.text, /被锁定.*重试/u, `持续持有 local-3111.lock 时未跳过 .sent-* 并安排重试：${rHeld.text}`)
+    assert.equal((await readFile(sentFile, 'utf8')).includes(heldLockId), true, '持有 local-3111.lock 时强行改写了 .sent-*')
+
+    await rm(baseLock, { force: true })
+    const heldCleaned = await waitFor(async () => !(await readFile(sentFile, 'utf8')).includes(heldLockId), 3000, 50)
+    assert.equal(heldCleaned, true, '释放 local-3111.lock 后重试未清理 .sent-*')
+    assert.equal((await readFile(sentFile, 'utf8')).includes('other-held-keep'), true, '重试清理 .sent-* 误删其他会话')
+    await runSpool('off burn=off', heldLockId)
+  } finally {
+    await rm(baseLock, { force: true }).catch(() => {})
+    await rm(drainLock, { force: true }).catch(() => {})
+    for (const id of [sentId, briefLockId, heldLockId]) {
+      globalThis.__DSH_INCOGNITO__.map.delete(id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(id)
+    }
+    await hostSpool.disposeAll()
+    if (savedHook === undefined) delete globalThis.__DSH_INCOGNITO_HOOK__
+    else globalThis.__DSH_INCOGNITO_HOOK__ = savedHook
+    process.env.DSH_HOME = savedHome
+    process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = savedSpoolDir
+    await rm(spoolTestRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P2-1 patch-agentmemory.mjs 上游升级备份轮转、严格 CLI 参数（--help/非法参数）与 Windows --check 无 EINVAL', async () => {
+  const patcher = join(packageRoot, 'scripts', 'patch-agentmemory.mjs')
+  const rotRoot = await mkdtemp(join(tmpdir(), 'incognito-p21-patcher-'))
+  try {
+    // 1) --help exits 0 without touching files
+    const helpRes = spawnSync(process.execPath, [patcher, '--help'], { encoding: 'utf8' })
+    assert.equal(helpRes.status, 0, `--help 应以 0 退出，实际 ${helpRes.status}：${helpRes.stderr}`)
+    assert.match(helpRes.stdout, /--check|--restore|--file/u, `--help 未打印用法：${helpRes.stdout}`)
+
+    // 2) Unknown flag --bogus exits 2 without modifying sentinel file
+    const sentinel = join(rotRoot, 'sentinel-dsh.mjs')
+    await writeFile(sentinel, '// untouched-sentinel\n', 'utf8')
+    const bogusRes = spawnSync(process.execPath, [patcher, '--bogus', '--file', sentinel], { encoding: 'utf8' })
+    assert.equal(bogusRes.status, 2, `未知参数 --bogus 应返回退出码 2，实际 ${bogusRes.status}`)
+    assert.equal(await readFile(sentinel, 'utf8'), '// untouched-sentinel\n', '未知参数时不应修改目标文件')
+
+    // 3) Backup rotation on upstream upgrade: old .bak + newer unpatched dsh.mjs -> rotates old .bak to .bak.prev-* and backs up newer clean upstream
+    const targetFile = join(rotRoot, 'dsh.mjs')
+    const backupFile = `${targetFile}.bak`
+    const oldUpstream = '// old-upstream-v1\nexport function apply() {}\n'
+    const newerUpstream = [
+      '// newer-upstream-v2',
+      'export function apply(ctx) {',
+      '\tasync function post(path, body, signal) {',
+      '\t\treturn { status: 200, body: {} };',
+      '\t}',
+      '\tfunction sessionState(session) {',
+      '\t\tconst cwd = "";',
+      '\t\tconst current = {};',
+      '\t\t\tenqueue(current, async () => {',
+      '\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+      '\t\t\t\t\tsessionId: session.id,',
+      '\t\t\t\t\tcwd,',
+      '\t\t\t\t\tproject: current.project,',
+      '\t\t\t\t\tagentId: "dsh"',
+      '\t\t\t\t})).body.context);',
+      '\t\t\t});',
+      '\t\t\tcurrent.ready = current.tail;',
+      '\t}',
+      '\tfunction observe(session, state, event, hookType, data) {',
+      '\t\tenqueue(state, async () => {',
+      '\t\t\tif (await deliver(body) === "retry") appendSpool(url, eventId, body, "unreachable");',
+      '\t\t});',
+      '\t}',
+      '\tfunction finish(id, state) {',
+      '\t\tenqueue(state, () => post("/session/end", { sessionId: id }));',
+      '\t}',
+      '\tctx.on("session/created", sessionState);',
+      '\tctx.on("session/disposed", (session) => {',
+      '\t\tdisposed.add(session);',
+      '\t\tconst state = states.get(session.id);',
+      '\t\tif (state) finish(session.id, state);',
+      '\t});',
+      '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {',
+      '\t\tconst decision = await next();',
+      '\t\tconst state = sessionState(agent.session);',
+      '\t\tawait state.ready;',
+      '\t\tif (signal.aborted || state.closing || closing) return decision;',
+      '\t\tif (signal.aborted || state.closing || closing || state.injected || !state.context) return decision;',
+      '\t\treturn decision;',
+      '\t});',
+      '\tconst drain = () => {',
+      '\t\tdraining = drainSpool(url, (item) => deliver({',
+      '\t\t\t...item.body,',
+      '\t\t}), {});',
+      '\t};',
+      '}',
+      '',
+    ].join('\n')
+    await writeFile(backupFile, oldUpstream, 'utf8')
+    await writeFile(targetFile, newerUpstream, 'utf8')
+
+    const applyRes = spawnSync(process.execPath, [patcher, '--file', targetFile], { encoding: 'utf8' })
+    assert.equal(applyRes.status, 0, `上游升级补丁写入失败（exit=${applyRes.status}）：${applyRes.stderr}\n${applyRes.stdout}`)
+
+    const filesAfter = await readdir(rotRoot)
+    const rotated = filesAfter.find(name => name.startsWith('dsh.mjs.bak.prev-'))
+    assert.ok(rotated, `未将旧备份轮转为 dsh.mjs.bak.prev-*，当前文件：${JSON.stringify(filesAfter)}`)
+    assert.equal(await readFile(join(rotRoot, rotated), 'utf8'), oldUpstream, '轮转后的旧备份内容不匹配')
+    assert.equal(await readFile(backupFile, 'utf8'), newerUpstream, '新的 .bak 应保存新版干净上游源码')
+
+    // --restore restores the newer upstream, NOT the old v1 backup
+    const restoreRes = spawnSync(process.execPath, [patcher, '--restore', '--file', targetFile], { encoding: 'utf8' })
+    assert.equal(restoreRes.status, 0, `--restore 失败：${restoreRes.stderr}`)
+    assert.equal(await readFile(targetFile, 'utf8'), newerUpstream, '--restore 应还原为新版上游，而不是旧版 v1 备份')
+
+    // 4) --check fallback (`npm root -g` on Windows) must never fail with EINVAL
+    const checkFallback = spawnSync(process.execPath, [patcher, '--check'], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        AGENTMEMORY_HOOK: '',
+        APPDATA: join(rotRoot, 'no-appdata'),
+        PNPM_HOME: '',
+        NVM_SYMLINK: '',
+        NVM_BIN: '',
+        npm_config_prefix: '',
+      },
+    })
+    assert.equal(String(checkFallback.stderr).includes('EINVAL'), false, `Windows --check 触发了 EINVAL：${checkFallback.stderr}`)
+    assert.ok(checkFallback.status === 0 || checkFallback.status === 2, `--check 异常退出码 ${checkFallback.status}：${checkFallback.stderr}`)
+  } finally {
+    await rm(rotRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P2-2a 双向跨进程同步：远端更新与移除 burn=off 会话实时生效，且临时损坏 JSON 不污染 mtime 缓存', async () => {
+  const syncRoot = await mkdtemp(join(tmpdir(), 'incognito-p22a-bidir-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = syncRoot
+  const remoteId = 'sess-p22a-remote'
+  const statePath = join(syncRoot, 'dsh-incognito', 'sessions.json')
+
+  const hostSync = makeContext(services)
+  plugin.apply(hostSync.ctx)
+  await sleep(60)
+  const cmdSync = hostSync.commands.get('incognito')
+  const runSync = (rawInput, id = remoteId) =>
+    cmdSync.handler({
+      commandId: 'test',
+      rawInput,
+      signal: new AbortController().signal,
+      agent: { session: { id, header: { cwd: syncRoot } }, ctx: hostSync.ctx },
+    })
+
+  try {
+    await mkdir(dirname(statePath), { recursive: true })
+    const t0 = new Date(Date.now() + 2000)
+
+    // 1) Another process adds a burn=off session (inject=false, write=false)
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [remoteId]: {
+            injectMemory: false,
+            writeMemory: false,
+            burnAfterRead: false,
+            since: 1000,
+            ownerPid: 88888,
+            ownerBootId: 'other-boot-p22a',
+            updatedAt: 1000,
+          },
+        },
+        pendingBurns: {},
+      }),
+      'utf8',
+    )
+    await utimes(statePath, t0, t0)
+
+    const dRecall0 = await hostSync.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: remoteId } } }, next)
+    assert.equal(dRecall0.kind, 'deny', '初次同步未导入另一进程的 burn=off 会话')
+    assert.equal(registry(remoteId)?.injectMemory, false)
+
+    // 2) Transient corrupt write with timestamp t1 must NOT poison lastSessionsDiskMtimeMs
+    const t1 = new Date(t0.getTime() + 2000)
+    await writeFile(statePath, '{corrupt-mid-write', 'utf8')
+    await utimes(statePath, t1, t1)
+    await runSync('status json', remoteId)
+    assert.equal(registry(remoteId)?.injectMemory, false, '临时损坏读取不应清空已有内存条目')
+
+    // Now write valid updated JSON (inject=true, updatedAt=2000) keeping the EXACT SAME mtime t1!
+    await writeFile(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          [remoteId]: {
+            injectMemory: true,
+            writeMemory: false,
+            burnAfterRead: false,
+            since: 1000,
+            ownerPid: 88888,
+            ownerBootId: 'other-boot-p22a',
+            updatedAt: 2000,
+          },
+        },
+        pendingBurns: {},
+      }),
+      'utf8',
+    )
+    await utimes(statePath, t1, t1)
+
+    // Trigger sync via tools/pre-execute (or status json) -> must re-read even with same mtime t1 and apply inject=true!
+    const stUpdated = JSON.parse((await runSync('status json', remoteId)).text)
+    assert.equal(stUpdated.mode?.injectMemory, true, '临时损坏 JSON 污染了 mtime 缓存，导致未同步远端更新后的 inject=true！')
+    const dRecall1 = await hostSync.emit('tools/pre-execute', { name: 'memory_recall', agent: { session: { id: remoteId } } }, next)
+    assert.equal(dRecall1.kind, 'enter', '远端改为 inject=true 后 memory_recall 应放行')
+
+    // 3) Another process disables/removes remoteId -> local map deletes it live!
+    const t2 = new Date(t1.getTime() + 2000)
+    await writeFile(statePath, JSON.stringify({ version: 1, sessions: {}, pendingBurns: {} }), 'utf8')
+    await utimes(statePath, t2, t2)
+
+    const stRemoved = JSON.parse((await runSync('status json', remoteId)).text)
+    assert.equal(stRemoved.active, false, '远端移除 burn=off 会话后本地未同步移除')
+    assert.equal(registry(remoteId), undefined, '远端移除后 registry().map 仍残留旧条目')
+    const dSaveAfter = await hostSync.emit('tools/pre-execute', { name: 'memory_save', agent: { session: { id: remoteId } } }, next)
+    assert.equal(dSaveAfter.kind, 'enter', '远端移除无痕后 memory_save 仍被误拦')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(remoteId)
+    await hostSync.disposeAll()
+    process.env.DSH_HOME = savedHome
+    await rm(syncRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P2-2b enableSession 立即驱逐 sessionQuery 与 overview-cache.v1.json，并从 agents.store 回退安装提示词', async () => {
+  const immRoot = await mkdtemp(join(tmpdir(), 'incognito-p22b-immediate-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = immRoot
+  const targetId = 'sess-p22b-target'
+  const keepId = 'sess-p22b-keep'
+  const deletedQueryIds = []
+  const registeredHints = []
+
+  const overviewFile = join(immRoot, 'storages', 'dsh-context', 'overview-cache.v1.json')
+  await mkdir(dirname(overviewFile), { recursive: true })
+  await writeFile(
+    overviewFile,
+    JSON.stringify({
+      format: 1,
+      savedAt: Date.now(),
+      sessions: [
+        { session: { id: targetId, title: 'prior-secret' } },
+        { session: { id: keepId, title: 'keep-normal' } },
+      ],
+    }),
+    'utf8',
+  )
+
+  const liveAgent = { id: targetId, session: { id: targetId } }
+  const immServices = {
+    ...services,
+    sessionQuery: {
+      async deleteSession(id) {
+        deletedQueryIds.push(id)
+      },
+    },
+    agents: {
+      store: new Map([[targetId, liveAgent]]),
+    },
+    agentPresets: {
+      serviceFor(agent, svcName) {
+        if (agent === liveAgent && svcName === 'systemPrompt') {
+          return {
+            context(def) {
+              registeredHints.push({ agentId: agent.id, name: def.name })
+              return () => {}
+            },
+          }
+        }
+        return undefined
+      },
+    },
+  }
+  const routes = []
+  const webServer = {
+    host: '127.0.0.1',
+    register(spec) {
+      routes.push(spec)
+      return () => {}
+    },
+  }
+  const hostImm = makeContext(immServices)
+  hostImm.ctx.inject = (deps, cb) => {
+    if (Array.isArray(deps) && deps.includes('webServer')) {
+      cb({ ...hostImm.ctx, webServer })
+    }
+  }
+  plugin.apply(hostImm.ctx)
+  await sleep(60)
+
+  try {
+    // Enable via HTTP API (so invocation has NO `target.agent` and `activeAgents` doesn't have targetId — tests agents.store fallback!)
+    assert.equal(routes.length, 1)
+    const chunks = [Buffer.from(JSON.stringify({ sessionId: targetId, injectMemory: false, writeMemory: false, burnAfterRead: false }), 'utf8')]
+    let statusCode = 0
+    await routes[0].handler(
+      {
+        method: 'POST',
+        url: '/dsh-incognito/api/enable',
+        headers: { host: '127.0.0.1:43120', 'x-dsh-incognito': '1' },
+        async *[Symbol.asyncIterator]() { for (const c of chunks) yield c },
+      },
+      { writeHead(code) { statusCode = code }, end() {} },
+    )
+    assert.equal(statusCode, 200)
+    assert.equal(deletedQueryIds.includes(targetId), true, 'enableSession 未立即调用 sessionQuery.deleteSession')
+    const overviewAfter = JSON.parse(await readFile(overviewFile, 'utf8'))
+    assert.deepEqual(overviewAfter.sessions.map(s => s.session.id), [keepId], 'enableSession 未立即从 overview-cache.v1.json 驱逐目标会话')
+    assert.equal(registeredHints.some(x => x.agentId === targetId && x.name === 'incognito'), true, 'enableSession 未从 agents.store 回退查找活跃 agent 并安装提示词')
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(targetId)
+    await hostImm.disposeAll()
+    process.env.DSH_HOME = savedHome
+    await rm(immRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P2-2c workspace/session-archived 与同 tick session/disposed 并发不死锁、不绕过 setImmediate 且仅焚毁一次', async () => {
+  const raceRoot = await mkdtemp(join(tmpdir(), 'incognito-p22c-same-tick-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = raceRoot
+  const raceId = 'sess-p22c-race'
+  const raceDir = join(raceRoot, 'sessions', PROJECT, raceId)
+  await mkdir(raceDir, { recursive: true })
+  const raceLog = join(raceDir, 'session.v4.jsonl.zstd')
+  await writeFile(raceLog, zstdCompressSync(Buffer.from(`{"type":"session","id":"${raceId}"}\n`)))
+
+  let inArchiveLock = false
+  let deadlockDetected = false
+  let wsQueue = Promise.resolve()
+  const enqueueWs = fn => {
+    const nextOp = wsQueue.then(fn, fn)
+    wsQueue = nextOp.catch(() => {})
+    return nextOp
+  }
+
+  let hostRace
+  const raceServices = {
+    sessionPersistence: {
+      async stat(id) {
+        return id === raceId ? { location: { kind: 'jsonl', path: raceLog } } : undefined
+      },
+    },
+    workspaceRegistry: {
+      list() {
+        return [{
+          async detachSession() {
+            if (inArchiveLock) deadlockDetected = true
+            return enqueueWs(() => {})
+          },
+        }]
+      },
+      async archiveSession(id) {
+        return enqueueWs(async () => {
+          inArchiveLock = true
+          try {
+            // Fire workspace/session-archived AND same-tick session/disposed while holding wsQueue lock!
+            const archHandlers = hostRace.handlers.get('workspace/session-archived') ?? []
+            const dispHandlers = hostRace.handlers.get('session/disposed') ?? []
+            for (const h of archHandlers) h({ sessionId: id })
+            for (const h of dispHandlers) h({ id })
+            // Yield a microtask so any synchronous/microtask burn (bypassing setImmediate) would collide with inArchiveLock!
+            await Promise.resolve()
+          } finally {
+            inArchiveLock = false
+          }
+        })
+      },
+      async unpinSession() {
+        if (inArchiveLock) deadlockDetected = true
+        return enqueueWs(() => {})
+      },
+      async unarchiveSession() {
+        if (inArchiveLock) deadlockDetected = true
+        return enqueueWs(() => {})
+      },
+    },
+  }
+
+  hostRace = makeContext(raceServices)
+  plugin.apply(hostRace.ctx)
+  await sleep(60)
+  const cmdRace = hostRace.commands.get('incognito')
+
+  try {
+    await cmdRace.handler({
+      commandId: 'test',
+      rawInput: 'on inject=off write=off burn=on',
+      signal: new AbortController().signal,
+      agent: { session: { id: raceId, header: { cwd: raceRoot } }, ctx: hostRace.ctx },
+    })
+    await raceServices.workspaceRegistry.archiveSession(raceId)
+    const gone = await waitFor(
+      async () =>
+        !existsSync(raceDir) &&
+        registry(raceId) === undefined &&
+        (await readText(join(raceRoot, 'dsh-incognito', 'burn.log'))).includes(`burn session=${raceId} `),
+      2000,
+    )
+    assert.equal(gone, true, '同 tick archive+disposed 后会话目录未焚毁')
+    assert.equal(deadlockDetected, false, '同 tick session/disposed 绕过了 setImmediate 延迟并在 archiveSession 锁内调用了 workspaceRegistry！')
+    const logText = await readFile(join(raceRoot, 'dsh-incognito', 'burn.log'), 'utf8')
+    const okBurns = logText.split('\n').filter(line => line.includes(`burn session=${raceId} `) && line.includes('ok=true'))
+    assert.equal(okBurns.length, 1, `期望恰好 1 条成功焚毁审计，实际 ${okBurns.length} 条：\n${logText}`)
+  } finally {
+    globalThis.__DSH_INCOGNITO__.map.delete(raceId)
+    globalThis.__DSH_INCOGNITO__.burned.delete(raceId)
+    await hostRace.disposeAll()
+    process.env.DSH_HOME = savedHome
+    await rm(raceRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P2-2e sweepBurnedOrphans 快速路径（先扫 projcache 求交集）与 burn.log 超 1 MiB 自动裁剪', async () => {
+  const capRoot = await mkdtemp(join(tmpdir(), 'incognito-p22e-sweep-cap-'))
+  const savedHome = process.env.DSH_HOME
+  process.env.DSH_HOME = capRoot
+
+  const burnedOrphanId = 'sess-p22e-burned-orphan'
+  const burnedNoCacheId = 'sess-p22e-burned-nocache'
+  const normalKeepId = 'sess-p22e-normal-keep'
+  const projDir = join(capRoot, 'storages', 'session_projcache', 'sessions')
+  const burnLogFile = join(capRoot, 'dsh-incognito', 'burn.log')
+
+  try {
+    await mkdir(dirname(burnLogFile), { recursive: true })
+    // 1) Fast path: empty/absent projcache dir -> startup sweep finishes cleanly without error
+    await writeFile(
+      burnLogFile,
+      `${new Date().toISOString()} burn session=${burnedNoCacheId} reason=exit ok=true partial=false removed=["session-dir"] residuals=[] problems=[]\n`,
+      'utf8',
+    )
+    const domainCalls = []
+    const sweepServices = {
+      ...services,
+      storageDomain: {
+        get(name) {
+          if (name !== 'session_projcache') return undefined
+          return {
+            table(t) {
+              if (t !== 'sessions') return undefined
+              return { async delete(id) { domainCalls.push(id) } }
+            },
+          }
+        },
+      },
+    }
+    const hostFast = makeContext(sweepServices)
+    hostFast.ctx.inject = (deps, cb) => {
+      if (Array.isArray(deps) && deps.includes('storageDomain')) cb({ ...hostFast.ctx, storageDomain: sweepServices.storageDomain })
+    }
+    plugin.apply(hostFast.ctx)
+    await sleep(100)
+    assert.deepEqual(domainCalls, [], 'projcache 目录为空时不应触发任何 storageDomain 驱逐')
+    await hostFast.disposeAll()
+
+    // 2) Matching orphan projcache present -> swept while unrelated normal projcache survives
+    await mkdir(projDir, { recursive: true })
+    await writeFile(join(projDir, `${burnedOrphanId}.json`), '{"orphan":true}', 'utf8')
+    await writeFile(join(projDir, `${normalKeepId}.json`), '{"keep":true}', 'utf8')
+    await writeFile(
+      burnLogFile,
+      [
+        `${new Date().toISOString()} burn session=${burnedNoCacheId} reason=exit ok=true partial=false removed=["session-dir"] residuals=[] problems=[]`,
+        `${new Date().toISOString()} burn session=${burnedOrphanId} reason=exit ok=true partial=false removed=["session-dir"] residuals=[] problems=[]`,
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const hostSweep = makeContext(sweepServices)
+    hostSweep.ctx.inject = (deps, cb) => {
+      if (Array.isArray(deps) && deps.includes('storageDomain')) cb({ ...hostSweep.ctx, storageDomain: sweepServices.storageDomain })
+    }
+    plugin.apply(hostSweep.ctx)
+    const swept = await waitFor(() => !existsSync(join(projDir, `${burnedOrphanId}.json`)), 1500)
+    assert.equal(swept, true, 'sweepBurnedOrphans 未清扫交集中的孤儿 projcache')
+    assert.equal(existsSync(join(projDir, `${normalKeepId}.json`)), true, 'sweepBurnedOrphans 误删了正常会话的 projcache')
+    assert.equal(domainCalls.includes(burnedOrphanId), true)
+    assert.equal(domainCalls.includes(burnedNoCacheId), false, '无对应 projcache 文件的历史 burnedId 不应触发驱逐')
+
+    // 3) burn.log > 1 MiB -> trimmed cleanly on next audit write, newline-aligned, newest line preserved
+    const padLine = '2026-01-01T00:00:00.000Z audit-padding-line-' + 'x'.repeat(200) + '\n'
+    const countLines = Math.ceil((1150 * 1024) / Buffer.byteLength(padLine))
+    await writeFile(burnLogFile, padLine.repeat(countLines), 'utf8')
+    assert.ok((await stat(burnLogFile)).size > 1024 * 1024, '前置条件：burn.log 应大于 1 MiB')
+
+    const cmdCap = hostSweep.commands.get('incognito')
+    await cmdCap.handler({
+      commandId: 'test',
+      rawInput: 'on inject=off write=off burn=off',
+      signal: new AbortController().signal,
+      agent: { session: { id: 'sess-p22e-trim-trigger', header: { cwd: capRoot } }, ctx: hostSweep.ctx },
+    })
+    const stAfter = await stat(burnLogFile)
+    assert.ok(stAfter.size < 1024 * 1024, `burn.log 超过 1 MiB 后未自动裁剪，当前大小 ${stAfter.size} B`)
+    assert.ok(stAfter.size >= 400 * 1024, `burn.log 裁剪过度，当前大小 ${stAfter.size} B`)
+    const trimmedText = await readFile(burnLogFile, 'utf8')
+    const firstLine = trimmedText.slice(0, trimmedText.indexOf('\n'))
+    assert.match(firstLine, /^2026-01-01T00:00:00\.000Z audit-padding-line-/u, `burn.log 裁剪后首行未按换行对齐：${firstLine.slice(0, 80)}`)
+    assert.ok(trimmedText.includes('on session=sess-p22e-trim-trigger'), 'burn.log 裁剪后丢失了最新写入的审计记录')
+
+    globalThis.__DSH_INCOGNITO__.map.delete('sess-p22e-trim-trigger')
+    await hostSweep.disposeAll()
+  } finally {
+    globalThis.__DSH_INCOGNITO__.burned.delete(burnedOrphanId)
+    process.env.DSH_HOME = savedHome
+    await rm(capRoot, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
+await check('P2-3 client.js buildApiUrl 路由解析、Hook 状态告警、浅色高对比 CSS、无无限 rAF 与中英双语', async () => {
+  const clientCode = await readFile(join(packageRoot, 'client.js'), 'utf8')
+
+  // Static guarantees
+  assert.match(clientCode, /#B91C1C/iu, 'client.js 缺少浅色模式高对比 .dsh-incog-warn 颜色 #B91C1C')
+  assert.equal(/requestAnimationFrame\s*\(\s*tick\s*\)/u.test(clientCode), false, 'client.js 不应保留无限 60fps requestAnimationFrame(tick) 循环')
+  assert.equal(clientCode.includes('不上报 3111'), false, 'client.js 不应硬编码 "不上报 3111"')
+
+  // Load client.js in a lightweight VM with a minimal React hook harness for real runtime testing
+  function loadClientSandbox({ href, baseURI, lang = 'zh-CN', fetchImpl }) {
+    let hooks = []
+    let hookIdx = 0
+    let pendingEffects = []
+    const cleanups = []
+    const Fragment = Symbol('Fragment')
+
+    const React = {
+      Fragment,
+      createElement(type, props, ...children) {
+        const flat = []
+        const push = item => {
+          if (Array.isArray(item)) for (const c of item) push(c)
+          else if (item !== null && item !== undefined && item !== false && item !== true) flat.push(item)
+        }
+        push(children)
+        return { type, props: props ?? {}, children: flat }
+      },
+      useState(init) {
+        const idx = hookIdx++
+        if (!(idx in hooks)) hooks[idx] = typeof init === 'function' ? init() : init
+        const setState = next => {
+          hooks[idx] = typeof next === 'function' ? next(hooks[idx]) : next
+        }
+        return [hooks[idx], setState]
+      },
+      useRef(init) {
+        const idx = hookIdx++
+        if (!(idx in hooks)) hooks[idx] = { current: init }
+        return hooks[idx]
+      },
+      useCallback(fn, deps) {
+        const idx = hookIdx++
+        const prev = hooks[idx]
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+        if (changed) hooks[idx] = { deps, value: fn }
+        return hooks[idx].value
+      },
+      useMemo(fn, deps) {
+        const idx = hookIdx++
+        const prev = hooks[idx]
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+        if (changed) hooks[idx] = { deps, value: fn() }
+        return hooks[idx].value
+      },
+      useEffect(fn, deps) {
+        const idx = hookIdx++
+        const prev = hooks[idx]
+        const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+        if (changed) {
+          hooks[idx] = { deps, cleanup: prev?.cleanup }
+          pendingEffects.push({ idx, fn })
+        }
+      },
+      useLayoutEffect(fn, deps) {
+        return React.useEffect(fn, deps)
+      },
+    }
+
+    const locObj = new URL(href)
+    let loadedExports = null
+    const doc = {
+      baseURI: baseURI ?? href,
+      documentElement: { lang },
+      head: { appendChild() {} },
+      body: { addEventListener() {}, removeEventListener() {} },
+      getElementById: () => null,
+      createElement: () => ({ id: '', textContent: '', remove() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    const win = {
+      location: { href: locObj.href, origin: locObj.origin, pathname: locObj.pathname },
+      innerWidth: 1280,
+      innerHeight: 800,
+      addEventListener() {},
+      removeEventListener() {},
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame() {},
+      __ModuleLoader__: {
+        load(spec) {
+          loadedExports = spec.factory(name => {
+            if (name === 'react') return React
+            if (name === 'react-dom') return { createPortal: null }
+            throw new Error(`unexpected require: ${name}`)
+          })
+        },
+      },
+    }
+    const sandbox = {
+      window: win,
+      document: doc,
+      navigator: { language: lang },
+      fetch: fetchImpl ?? (async () => ({ ok: false, status: 404, text: async () => '' })),
+      URL,
+      AbortController,
+      setTimeout,
+      clearTimeout,
+      console,
+      Map,
+      Set,
+      Promise,
+      Date,
+      Math,
+      JSON,
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      Symbol,
+      Error,
+      RegExp,
+    }
+    vm.runInNewContext(clientCode, sandbox)
+
+    function attachRefs(node) {
+      if (!node || typeof node !== 'object') return
+      if (node.props?.ref && typeof node.props.ref === 'object' && !node.props.ref.current) {
+        node.props.ref.current = {
+          getBoundingClientRect: () => ({ top: 10, bottom: 38, left: 400, right: 480, width: 80, height: 28 }),
+          closest: () => null,
+          contains: () => false,
+        }
+      }
+      for (const c of node.children ?? []) attachRefs(c)
+    }
+
+    function render(Component, props) {
+      hookIdx = 0
+      pendingEffects = []
+      const tree = Component(props)
+      attachRefs(tree)
+      const effects = pendingEffects
+      pendingEffects = []
+      for (const eff of effects) {
+        if (typeof hooks[eff.idx]?.cleanup === 'function') hooks[eff.idx].cleanup()
+        const cleanup = eff.fn()
+        if (typeof cleanup === 'function') {
+          hooks[eff.idx].cleanup = cleanup
+          cleanups.push(cleanup)
+        }
+      }
+      return tree
+    }
+
+    function unmount() {
+      for (const fn of cleanups.splice(0).reverse()) {
+        try { fn() } catch {}
+      }
+      hooks = []
+    }
+
+    return { exports: loadedExports, render, unmount, window: win, document: doc }
+  }
+
+  function findNodes(node, pred, acc = []) {
+    if (!node || typeof node !== 'object') return acc
+    if (pred(node)) acc.push(node)
+    for (const c of node.children ?? []) findNodes(c, pred, acc)
+    return acc
+  }
+  function collectText(node) {
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (!node || typeof node !== 'object') return ''
+    return (node.children ?? []).map(collectText).join(' ')
+  }
+
+  // 1) buildApiUrl across nested SPA route, /plugins/ route, and reverse-proxy <base href="/dsh/">
+  const sbSpa = loadClientSandbox({ href: 'http://127.0.0.1:3000/sessions/abc', baseURI: 'http://127.0.0.1:3000/sessions/abc' })
+  assert.equal(typeof sbSpa.exports.buildApiUrl, 'function', 'client.js 未导出 buildApiUrl')
+  assert.equal(sbSpa.exports.buildApiUrl('/dsh-incognito/api/status'), 'http://127.0.0.1:3000/dsh-incognito/api/status', '嵌套 SPA 路由 /sessions/abc 解析错误')
+
+  const sbPlug = loadClientSandbox({ href: 'http://127.0.0.1:3000/plugins/foo/bar', baseURI: 'http://127.0.0.1:3000/plugins/foo/bar' })
+  assert.equal(sbPlug.exports.buildApiUrl('/dsh-incognito/api/status'), 'http://127.0.0.1:3000/dsh-incognito/api/status', '/plugins/ 路由解析错误')
+
+  const sbProxy = loadClientSandbox({ href: 'http://127.0.0.1:3000/dsh/sessions/abc', baseURI: 'http://127.0.0.1:3000/dsh/' })
+  assert.equal(sbProxy.exports.buildApiUrl('/dsh-incognito/api/status'), 'http://127.0.0.1:3000/dsh/dsh-incognito/api/status', '反代 <base href="/dsh/"> 解析错误')
+
+  // 2) Hook warning rendering: unpatched -> warn; patched & !live -> warn; absent & !live -> NO warn; English locale -> English copy
+  async function renderWithStatus(statusPayload, lang = 'zh-CN') {
+    const sb = loadClientSandbox({
+      href: 'http://127.0.0.1:3000/sessions/s1',
+      lang,
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ ok: true, ...statusPayload }) }),
+    })
+    const props = { sessionId: 's1', execute: async () => {}, subscribeUpdates: () => () => {} }
+    sb.render(sb.exports.IncognitoHeaderButton, props)
+    await sleep(30)
+    const closedTree = sb.render(sb.exports.IncognitoHeaderButton, props)
+    const triggerBtn = findNodes(closedTree, n => n.type === 'button' && String(n.props?.className ?? '').includes('dsh-incog-btn'))[0]
+    assert.ok(triggerBtn, '未渲染无痕主按钮')
+    triggerBtn.props.onClick?.({ stopPropagation() {} })
+    sb.render(sb.exports.IncognitoHeaderButton, props)
+    await sleep(20)
+    const openTree = sb.render(sb.exports.IncognitoHeaderButton, props)
+    sb.unmount()
+    return { closedTree, openTree }
+  }
+
+  const baseActiveMode = { injectMemory: false, writeMemory: false, burnAfterRead: true }
+  const defaultsObj = { injectMemory: false, writeMemory: false, burnAfterRead: true }
+
+  // 2a) unpatched hook while write=off -> red warn dot + .dsh-incog-warn alert
+  const rUnpatched = await renderWithStatus({
+    active: true,
+    mode: baseActiveMode,
+    defaults: defaultsObj,
+    autoEnable: false,
+    hook: { live: false, complete: false, active: [], disk: 'unpatched' },
+    warning: null,
+  })
+  assert.ok(findNodes(rUnpatched.closedTree, n => String(n.props?.className ?? '').includes('dsh-incog-dot') && String(n.props?.className ?? '').includes('warn')).length > 0, 'hook=unpatched 时未显示红色告警圆点')
+  assert.ok(findNodes(rUnpatched.openTree, n => String(n.props?.className ?? '').includes('dsh-incog-warn')).length > 0, 'hook=unpatched 时弹窗未显示 .dsh-incog-warn 告警条')
+
+  // 2b) patched on disk but not live yet -> red warn dot + .dsh-incog-warn alert
+  const rPatchedNotLive = await renderWithStatus({
+    active: true,
+    mode: baseActiveMode,
+    defaults: defaultsObj,
+    autoEnable: false,
+    hook: { live: false, complete: false, active: [], disk: 'patched' },
+    warning: null,
+  })
+  assert.ok(findNodes(rPatchedNotLive.closedTree, n => String(n.props?.className ?? '').includes('dsh-incog-dot') && String(n.props?.className ?? '').includes('warn')).length > 0, 'hook=patched&&!live 时未显示红色告警圆点')
+  assert.ok(findNodes(rPatchedNotLive.openTree, n => String(n.props?.className ?? '').includes('dsh-incog-warn')).length > 0, 'hook=patched&&!live 时弹窗未显示告警条')
+
+  // 2c) hook absent && !live -> MUST NOT falsely alarm users without AgentMemory
+  const rAbsent = await renderWithStatus({
+    active: true,
+    mode: baseActiveMode,
+    defaults: defaultsObj,
+    autoEnable: false,
+    hook: { live: false, complete: false, active: [], disk: 'absent' },
+    warning: null,
+  })
+  assert.equal(findNodes(rAbsent.closedTree, n => String(n.props?.className ?? '').includes('dsh-incog-dot') && String(n.props?.className ?? '').includes('warn')).length, 0, 'hook=absent&&!live 时不应误报红色告警圆点')
+  assert.equal(findNodes(rAbsent.openTree, n => String(n.props?.className ?? '').includes('dsh-incog-warn')).length, 0, 'hook=absent&&!live 时不应误报 .dsh-incog-warn')
+
+  // 2d) English locale renders English UI copy
+  const rEn = await renderWithStatus({
+    active: true,
+    mode: baseActiveMode,
+    defaults: defaultsObj,
+    autoEnable: false,
+    hook: { live: true, complete: true, active: ['observe'], disk: 'patched' },
+    warning: null,
+  }, 'en')
+  const enText = collectText(rEn.openTree)
+  assert.match(enText, /Incognito/u, `lang="en" 未渲染英文文案：${enText}`)
+  assert.equal(/[\u4e00-\u9fff]/u.test(enText), false, `lang="en" 文案中混入了中文字符：${enText}`)
+})
+
+await check('P3 mount-profile.mjs 参数校验、白名单复制、原子更新清单、--status 与 --unmount，及 package.json / CI 配置', async () => {
+  const pkg = JSON.parse(await readFile(join(packageRoot, 'package.json'), 'utf8'))
+  assert.equal(pkg.engines?.node, '>=22.15', `package.json engines.node 应为 >=22.15，实际：${pkg.engines?.node}`)
+  assert.equal(pkg.scripts?.test, 'node scripts/selftest.mjs')
+  assert.equal(pkg.scripts?.verify, 'node scripts/verify-package.mjs')
+  const ciYml = await readFile(join(packageRoot, '.github', 'workflows', 'ci.yml'), 'utf8')
+  assert.match(ciYml, /npm run verify/u)
+  assert.match(ciYml, /npm test/u)
+
+  const mountScript = join(packageRoot, 'scripts', 'mount-profile.mjs')
+  const fakeProfile = await mkdtemp(join(tmpdir(), 'incognito-p3-profile-'))
+  const profilePkgPath = join(fakeProfile, 'package.json')
+  const initialManifest = `${JSON.stringify({
+    name: 'fake-dsh-profile',
+    dependencies: { 'other-plugin': '1.0.0' },
+    dsh: { profile: { bundles: ['other-plugin'] } },
+  }, null, 2)}\n`
+  await writeFile(profilePkgPath, initialManifest, 'utf8')
+  const env = { ...process.env, DSH_PROFILE_DIR: fakeProfile }
+
+  try {
+    // 1) --help exits 0 without touching profile
+    const hRes = spawnSync(process.execPath, [mountScript, '--help'], { encoding: 'utf8', env })
+    assert.equal(hRes.status, 0, `--help 应以 0 退出，实际 ${hRes.status}：${hRes.stderr}`)
+    assert.equal(await readFile(profilePkgPath, 'utf8'), initialManifest, '--help 不应修改目标 profile')
+
+    // 2) Unknown flag --unknown exits 2 without modifying target profile
+    const uRes = spawnSync(process.execPath, [mountScript, '--unknown'], { encoding: 'utf8', env })
+    assert.equal(uRes.status, 2, `未知参数 --unknown 应返回退出码 2，实际 ${uRes.status}`)
+    assert.equal(await readFile(profilePkgPath, 'utf8'), initialManifest, '未知参数不应修改 package.json')
+    assert.equal(existsSync(join(fakeProfile, 'node_modules', 'dsh-incognito')), false, '未知参数不应创建 node_modules/dsh-incognito')
+
+    // 3) Mount copies ONLY allowlisted package files (skips .git, .github, etc.) and updates package.json cleanly
+    const mRes = spawnSync(process.execPath, [mountScript], { encoding: 'utf8', env })
+    assert.equal(mRes.status, 0, `挂载失败（exit=${mRes.status}）：${mRes.stderr}\n${mRes.stdout}`)
+    const mountedDir = join(fakeProfile, 'node_modules', 'dsh-incognito')
+    for (const expected of ['package.json', 'index.js', 'client.js', 'cordis.patch.yml', join('locale', 'en.json'), join('locale', 'zh.json'), join('scripts', 'selftest.mjs')]) {
+      assert.equal(existsSync(join(mountedDir, expected)), true, `挂载副本缺少白名单文件：${expected}`)
+    }
+    assert.equal(existsSync(join(mountedDir, '.git')), false, '挂载副本不应复制 .git')
+    assert.equal(existsSync(join(mountedDir, '.github')), false, '挂载副本不应复制未在 files 白名单中的 .github')
+
+    const mountedManifest = JSON.parse(await readFile(profilePkgPath, 'utf8'))
+    assert.equal(mountedManifest.dependencies['other-plugin'], '1.0.0', '挂载破坏了其他插件依赖')
+    assert.ok(String(mountedManifest.dependencies['dsh-incognito']).startsWith('file:'), '未写入 file: 依赖')
+    assert.deepEqual(mountedManifest.dsh.profile.bundles, ['other-plugin', 'dsh-incognito'])
+
+    // 4) --status reports mounted
+    const sRes = spawnSync(process.execPath, [mountScript, '--status'], { encoding: 'utf8', env })
+    assert.equal(sRes.status, 0, `--status 失败：${sRes.stderr}`)
+    assert.match(sRes.stdout, /bundle list\s+yes/u)
+    assert.match(sRes.stdout, /node_modules\s+yes/u)
+
+    // 5) --unmount removes dsh-incognito from package.json while preserving other-plugin
+    const unRes = spawnSync(process.execPath, [mountScript, '--unmount'], { encoding: 'utf8', env })
+    assert.equal(unRes.status, 0, `--unmount 失败：${unRes.stderr}`)
+    const unmountedManifest = JSON.parse(await readFile(profilePkgPath, 'utf8'))
+    assert.equal(unmountedManifest.dependencies['other-plugin'], '1.0.0', '卸载误删了其他插件依赖')
+    assert.equal('dsh-incognito' in unmountedManifest.dependencies, false, '卸载未移除 dsh-incognito 依赖')
+    assert.deepEqual(unmountedManifest.dsh.profile.bundles, ['other-plugin'], '卸载未从 bundles 移除 dsh-incognito')
+    assert.equal(existsSync(mountedDir), false, '卸载未移走 node_modules/dsh-incognito')
+  } finally {
+    await rm(fakeProfile, { recursive: true, force: true }).catch(() => {})
   }
 })
 
@@ -2305,6 +3828,237 @@ if (hookPath && existsSync(hookPath)) {
     const active = globalThis.__DSH_INCOGNITO_HOOK__?.active
     assert.ok(active instanceof Set && active.has('session-archived'), '运行时握手未记录 session-archived 守卫')
   })
+
+  // --- P1-5 Phase B v2 tests: upgrade temp copy of real dsh.mjs & verify queued races + archive dedup ---
+  const v2HookFile = join(root, 'dsh-v2-upgraded.mjs')
+  await copyFile(hookPath, v2HookFile)
+
+  await check('Phase B P1-5 从 0d7a5fd 真实 dsh.mjs 增量升级至 v2 守卫且二次执行幂等', async () => {
+    const firstOut = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--file', v2HookFile], {
+      encoding: 'utf8',
+    })
+    const upgradedSrc = await readFile(v2HookFile, 'utf8')
+    assert.ok(upgradedSrc.includes(NEW_HOOK_MARKERS.handshake), 'v2 升级后缺少 Runtime handshake (v2) 标记')
+    assert.ok(upgradedSrc.includes(NEW_HOOK_MARKERS.observe), 'v2 升级后缺少 observe queue-checked 标记')
+    assert.ok(upgradedSrc.includes(NEW_HOOK_MARKERS.sessionStart), 'v2 升级后缺少 session-start queue-checked 标记')
+    assert.ok(upgradedSrc.includes(NEW_HOOK_MARKERS.preStep), 'v2 升级后缺少 pre-step post-await 标记')
+    assert.ok(upgradedSrc.includes(NEW_HOOK_MARKERS.sessionArchived), 'v2 升级后缺少 session-archived deduped 标记')
+
+    const checkOut = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--check', '--file', v2HookFile], {
+      encoding: 'utf8',
+    })
+    assert.match(checkOut, /结论：守卫齐全/u, `v2 --check 未报告守卫齐全：\n${checkOut}`)
+    const okCount = checkOut.split('\n').filter(line => line.includes('✔')).length
+    assert.equal(okCount, 10, `v2 --check 应有 10 处 ✔，实际 ${okCount}：\n${checkOut}`)
+
+    const secondOut = execFileSync(process.execPath, [join(packageRoot, 'scripts', 'patch-agentmemory.mjs'), '--file', v2HookFile], {
+      encoding: 'utf8',
+    })
+    assert.match(secondOut, /无需改动/u, `v2 二次运行应幂等输出无需改动，实际：${secondOut}\n（首次：${firstOut}）`)
+  })
+
+  const v2Hook = await import(pathToFileURL(v2HookFile).href)
+  const v2Calls = []
+  let v2FetchOverride = null
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (typeof v2FetchOverride === 'function') return v2FetchOverride(url, init)
+    const body = init?.body ? JSON.parse(init.body) : undefined
+    v2Calls.push({ url: String(url), body })
+    const payload = String(url).endsWith('/context') ? { context: 'V2 SAVED MEMORY' } : {}
+    return { ok: true, status: 200, json: async () => payload }
+  }
+  const memoryV2 = makeContext({})
+  v2Hook.apply(memoryV2.ctx, { url: 'http://127.0.0.1:9' })
+  await sleep(60)
+  const v2Paths = () => v2Calls.map(call => call.url.replace(/^.*\/agentmemory/u, ''))
+  const v2Count = suffix => v2Paths().filter(path => path === suffix).length
+
+  try {
+    await check('Phase B P2-1 handshake v2 加载即就绪：未触发任何会话结束前 status json 即报告 hook.live=true & hook.complete=true', async () => {
+      const hs = globalThis.__DSH_INCOGNITO_HOOK__
+      assert.equal(hs?.version, 2, `期望握手 version===2，实际 ${hs?.version}`)
+      assert.ok(hs?.guards instanceof Set, 'v2 握手应导出静态 guards Set')
+      for (const guard of ['observe', 'session-start', 'session-end', 'pre-step', 'session-created', 'pre-step-start', 'spool-drain', 'session-archived']) {
+        assert.ok(hs.guards.has(guard), `v2 静态 guards 缺少 ${guard}`)
+      }
+      const hsHost = makeContext(services)
+      plugin.apply(hsHost.ctx)
+      await sleep(50)
+      try {
+        const hsCmd = hsHost.commands.get('incognito')
+        const stRes = await hsCmd.handler({
+          commandId: 'test',
+          rawInput: 'status json',
+          signal: new AbortController().signal,
+          agent: { session: { id: 'sess-v2-hs-check', header: { cwd: root } }, ctx: hsHost.ctx },
+        })
+        const stData = JSON.parse(stRes.text)
+        assert.equal(stData.hook?.live, true, '加载 v2 钩子后 status json 应立即报告 hook.live=true')
+        assert.equal(stData.hook?.complete, true, '加载 v2 钩子后未结束任何会话前 status json 应立即报告 hook.complete=true')
+      } finally {
+        await hsHost.disposeAll()
+      }
+    })
+
+    await check('Phase B P1-5 异步队列竞态：排队的 ensureStarted()/observe() 与 pre-step await 后重检开关，防止泄漏与误写 spool', async () => {
+      // 1) Synchronous toggle BEFORE microtask queue drains: neither /session/start nor /observe leaks
+      const raceSync = sessionOf('session-v2-race-sync')
+      globalThis.__DSH_INCOGNITO__.map.delete(raceSync.id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(raceSync.id)
+      v2Calls.length = 0
+      await memoryV2.emit('session/created', raceSync)
+      // Emit user/message while NOT incognito, then immediately flip writeMemory=false synchronously before microtasks flush!
+      const eventHandlers = memoryV2.handlers.get('session/event') ?? []
+      for (const h of eventHandlers) {
+        h(raceSync, {
+          seq: 1,
+          time: Date.now(),
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'queued-before-incognito' }] },
+        })
+      }
+      globalThis.__DSH_INCOGNITO__.map.set(raceSync.id, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+      await sleep(120)
+      assert.equal(v2Count('/session/start'), 0, '排队的 ensureStarted() 未在回调内重检 writeMemory===false，泄漏了 /session/start！')
+      assert.equal(v2Count('/observe'), 0, '排队的 observe() 未在回调内重检 writeMemory===false，泄漏了 /observe！')
+      globalThis.__DSH_INCOGNITO__.map.delete(raceSync.id)
+
+      // 2) Queued observe #2 behind an in-flight slow request #1, plus in-flight #1 retry does NOT write to spool once write=off
+      const raceSpoolDir = await mkdtemp(join(tmpdir(), 'incognito-v2-race-spool-'))
+      const savedSpoolFlag = process.env.AGENTMEMORY_CAPTURE_SPOOL
+      const savedSpoolDir = process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR
+      process.env.AGENTMEMORY_CAPTURE_SPOOL = 'true'
+      process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = raceSpoolDir
+      const raceInFlight = sessionOf('session-v2-race-inflight')
+      v2Calls.length = 0
+      let releaseFirstObserve
+      const firstObserveStarted = new Promise(resolve => {
+        v2FetchOverride = async (url, init) => {
+          const body = init?.body ? JSON.parse(init.body) : undefined
+          v2Calls.push({ url: String(url), body })
+          if (String(url).endsWith('/observe') && body?.data?.prompt === 'first-inflight') {
+            resolve()
+            await new Promise(done => { releaseFirstObserve = done })
+            // Return 503 -> "retry" outcome; writeMemory is now false so dsh.mjs must NOT appendSpool!
+            return { ok: false, status: 503, json: async () => ({}) }
+          }
+          return { ok: true, status: 200, json: async () => ({}) }
+        }
+      })
+      try {
+        await memoryV2.emit('session/created', raceInFlight)
+        await memoryV2.emit('session/event', raceInFlight, {
+          seq: 1,
+          time: Date.now(),
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'first-inflight' }] },
+        })
+        await firstObserveStarted
+        // Queue a second observe behind #1 while still normal
+        await memoryV2.emit('session/event', raceInFlight, {
+          seq: 2,
+          time: Date.now(),
+          type: 'user/message',
+          data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'second-queued-secret' }] },
+        })
+        // Now enable incognito writeMemory=false BEFORE #1 finishes and BEFORE #2 runs
+        globalThis.__DSH_INCOGNITO__.map.set(raceInFlight.id, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+        releaseFirstObserve()
+        await sleep(140)
+
+        const secondLeaked = v2Calls.some(c => c.body?.data?.prompt === 'second-queued-secret')
+        assert.equal(secondLeaked, false, '排在队尾的 observe() 未重检 writeMemory===false，泄漏了 second-queued-secret！')
+        const spoolFiles = await readdir(raceSpoolDir)
+        for (const f of spoolFiles) {
+          if (!f.endsWith('.jsonl')) continue
+          const txt = await readFile(join(raceSpoolDir, f), 'utf8')
+          assert.equal(txt.includes(raceInFlight.id), false, '在途 /observe 返回 retry 且已切 write=off 时不应写入 spool！')
+        }
+      } finally {
+        v2FetchOverride = null
+        process.env.AGENTMEMORY_CAPTURE_SPOOL = savedSpoolFlag
+        process.env.AGENTMEMORY_CAPTURE_SPOOL_DIR = savedSpoolDir
+        globalThis.__DSH_INCOGNITO__.map.delete(raceInFlight.id)
+        await rm(raceSpoolDir, { recursive: true, force: true }).catch(() => {})
+      }
+
+      // 3) pre-step post-await re-check: switching injectMemory=false while awaiting /context suppresses injection
+      const racePreStep = sessionOf('session-v2-race-prestep')
+      globalThis.__DSH_INCOGNITO__.map.delete(racePreStep.id)
+      v2Calls.length = 0
+      v2FetchOverride = async (url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : undefined
+        v2Calls.push({ url: String(url), body })
+        if (String(url).endsWith('/context')) {
+          globalThis.__DSH_INCOGNITO__.map.set(racePreStep.id, { injectMemory: false, writeMemory: false, burnAfterRead: false })
+          return { ok: true, status: 200, json: async () => ({ context: 'SHOULD NOT INJECT' }) }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      }
+      try {
+        await memoryV2.emit('session/created', racePreStep)
+        const dec = await memoryV2.emit(
+          'agent/pre-step',
+          { agent: { session: racePreStep }, signal: new AbortController().signal },
+          async () => ({ kind: 'enter', messages: [{ id: 'm0', role: 'user', content: [{ type: 'text', text: 'hi' }] }] }),
+        )
+        assert.equal(dec.messages.length, 1, 'pre-step 在 await /context 期间切换 inject=off 后仍注入了记忆！')
+      } finally {
+        v2FetchOverride = null
+        globalThis.__DSH_INCOGNITO__.map.delete(racePreStep.id)
+      }
+    })
+
+    await check('Phase B P1-5 workspace/session-archived 去重：dispose 后归档与重复归档不重复发 /session/end，跨重启首次归档仍上报一次', async () => {
+      // 1) Started normal session: session/disposed sends /session/end once, later workspace/session-archived does NOT duplicate
+      const dispThenArch = sessionOf('session-v2-dispose-then-archive')
+      globalThis.__DSH_INCOGNITO__.map.delete(dispThenArch.id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(dispThenArch.id)
+      v2Calls.length = 0
+      await memoryV2.emit('session/created', dispThenArch)
+      await memoryV2.emit('session/event', dispThenArch, {
+        seq: 1,
+        time: Date.now(),
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] },
+      })
+      await sleep(100)
+      await memoryV2.emit('session/disposed', dispThenArch)
+      await sleep(100)
+      assert.equal(v2Count('/session/end'), 1, 'session/disposed 未上报 /session/end')
+      await memoryV2.emit('workspace/session-archived', { sessionId: dispThenArch.id })
+      await sleep(100)
+      assert.equal(v2Count('/session/end'), 1, 'session/disposed 后再触发 workspace/session-archived 重复上报了 /session/end！')
+
+      // 2) Cross-restart normal session (not in states): first archive sends /session/end once, second archive does NOT duplicate
+      const crossRestartId = 'session-v2-cross-restart-archive'
+      v2Calls.length = 0
+      await memoryV2.emit('workspace/session-archived', { sessionId: crossRestartId })
+      await sleep(100)
+      assert.equal(v2Count('/session/end'), 1, '跨重启正常会话首次归档未上报 /session/end')
+      await memoryV2.emit('workspace/session-archived', { sessionId: crossRestartId })
+      await sleep(100)
+      assert.equal(v2Count('/session/end'), 1, '跨重启正常会话重复归档重复上报了 /session/end！')
+
+      // 3) Network error on cross-restart archive does not cause unhandledRejection
+      let unhandled = null
+      const onUnhandled = err => { unhandled = err }
+      process.once('unhandledRejection', onUnhandled)
+      v2FetchOverride = async () => { throw new Error('simulated network down') }
+      try {
+        await memoryV2.emit('workspace/session-archived', { sessionId: 'session-v2-archive-net-err' })
+        await sleep(100)
+        assert.equal(unhandled, null, `workspace/session-archived 网络异常触发了 unhandledRejection: ${unhandled}`)
+      } finally {
+        v2FetchOverride = null
+        process.removeListener('unhandledRejection', onUnhandled)
+      }
+    })
+  } finally {
+    globalThis.fetch = prevFetch
+    await memoryV2.disposeAll()
+  }
 
   await memory.disposeAll()
 } else {

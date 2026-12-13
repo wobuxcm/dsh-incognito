@@ -15,33 +15,34 @@
 | 开关 | 关闭 / 开启行为 |
 | --- | --- |
 | **`injectMemory` 带入历史记忆** | **关闭时**：不注入 `AgentMemory` 历史记忆，并拦截 `memory_recall` / `memory_smart_search` / `memory_lesson_recall` / `memory_sessions` 及未知 `memory_*` 工具（兼容 `mcp__<server>__` 前缀） |
-| **`writeMemory` 写入共享记忆** | **关闭时**：阻断 `agentmemory-hooks` 向记忆守护进程（默认 `127.0.0.1:3111`）上报会话开始、提示、回复、工具调用、审批、压缩与结束事件，拦截 `memory_save` / `memory_lesson_save` / `memory_consolidate` / `memory_reflect` 工具，并尽力拦截通过 Shell/HTTP 工具直连记忆服务或 CLI |
-| **`burnAfterRead` 阅后即焚** | **开启时**：会话关闭/释放、归档或确认退出无痕时，立即彻底删除**本会话**的全部本地记录、索引、缓存与孤立附件（含开启无痕前同一会话的历史），绝不触碰其他会话 |
+| **`writeMemory` 写入共享记忆** | **关闭时**：阻断 `agentmemory-hooks` 向记忆守护进程（默认 `127.0.0.1:3111`，自动识别 `AGENTMEMORY_URL` / `AGENTMEMORY_PORT`）上报会话开始、提示、回复、工具调用、审批、压缩与结束事件，拦截 `memory_save` / `memory_lesson_save` / `memory_consolidate` / `memory_reflect` 工具，并尽力拦截通过 `run_code` / `terminal_*` / Shell / HTTP 工具直连记忆服务或 CLI |
+| **`burnAfterRead` 阅后即焚** | **开启时**：会话关闭/释放、归档或确认退出无痕时，立即彻底删除**本会话**的全部本地记录、索引、缓存与孤立附件（含 `$DSH_HOME/attachments/v1/` 持久化附件及开启无痕前同一会话的历史），绝不触碰其他会话 |
 
-三个开关完全解耦，可任意组合；且**子代理（subagent）会话会自动继承父会话的无痕开关**。
+三个开关完全解耦，可任意组合；**子代理（subagent）会话会自动继承父会话的无痕开关，且父会话触发阅后即焚时会级联焚毁其子代理会话**。
 
 ### 2. 顶栏右上角无痕按钮与静默 HTTP API
 
 - **活跃会话 + 新建空白会话双插槽无缝衔接**：无论是在已有会话中，还是在新建空白会话的 Hero 欢迎页，右上角都直接显示无痕图标按钮；在空白页点开无痕不会跳转页面、也不会往对话日志里写入任何 `/incognito` 命令记录。
-- **静默宿主接口**：通过宿主注册的 `/dsh-incognito/api/{status,enable,disable,default}` 接口（强制回环/受信 Host、同源校验及 `X-DSH-Incognito: 1` 自定义请求头）实现静默读写，并在不可用时自动降级到斜杠命令。
-- **快捷配置**：弹层内支持随时调整本会话 3 个开关并点击「更新本会话开关」热生效，支持「新会话默认自动开启无痕」快捷开关、「保存为默认组合」与「刷新宿主状态」，退出阅后即焚会话前需核实宿主状态并**二次点击确认**防误删。
+- **静默宿主接口（鉴权 + Owner 校验）**：通过宿主注册的 `/dsh-incognito/api/{status,enable,disable,default}` 接口实现静默读写（当宿主连接层提供 `connection.admit` 时强制校验请求鉴权与 `owner` 身份，并叠加回环/受信 Host、同源校验、严格 `Sec-Fetch-Site` 限制与 `X-DSH-Incognito: 1` 自定义请求头），并在不可用时自动降级到斜杠命令。
+- **快捷配置与 Hook 告警**：弹层内支持随时调整本会话 3 个开关并点击「更新本会话开关」热生效，支持「新会话默认自动开启无痕」、「保存为默认组合」与「刷新宿主状态」，支持中英双语界面；当关闭写入记忆但 `AgentMemory` 钩子补丁未打或未重启生效时，顶栏与弹层会给出高对比度告警提示（未安装 AgentMemory 时不误报）；退出阅后即焚会话前需核实宿主状态并**二次点击确认**防误删。
 
 ### 3. 进行中无痕会话通用可见性隔离
 
-- 开启无痕后，仅在 DSH 侧边栏会话列表与当前会话自身视图中可见；
-- 对 `sessionQuery`（含侧边栏全文搜索、SQLite FTS5、`dsh-context` 上下文洞察、会话引用/导出等插件）全面过滤进行中与已焚毁的无痕会话；
+- 开启无痕后，仅在 DSH 侧边栏会话列表与当前会话自身视图中可见，且支持跨进程状态双向同步；
+- 对 `sessionQuery`（含侧边栏全文搜索、SQLite FTS5、`dsh-context` 上下文洞察、会话引用/导出等插件）全面过滤进行中与已焚毁的无痕会话，开启无痕时立即清理既有 FTS5 索引与 `dsh-context` 概览缓存；
+- 接入 DSH 官方 `sessionLogDeepSeek.registerExclusion` 排除机制，阻止无痕及已焚毁会话进入 DeepSeek 会话日志归集；
 - 阻断 `sessionProjectionCache` 缓存落盘与 `sessionTitle` 自动标题生成（防止首条敏感提示词泄露到标题或触发额外 LLM 命名请求，保留手动重命名）。
 
 ### 4. 8 步即时焚毁管线（无需重启生效）
 
-触发焚毁后按序执行完整清理，无需重启 DSH：
+触发焚毁后按序执行完整清理，无需重启 DSH（对尚未落盘的空白会话同样完整清理内存、索引、缓存与状态，并级联焚毁 `burn=on` 子代理会话）：
 1. 标记 `burned` 集合（立即阻断任何迟到事件与缓存写入）
 2. 停止运行中活动
 3. 释放内存 `AgentLoop` / `Agent` / `Session` 并关闭 JSONL 写句柄释放文件锁
 4. 通过 `storageDomain` 官方表接口清除 `session_projcache`
 5. 从 `workspaceRegistry` 的常规/置顶/归档列表中彻底移出
 6. 清理 `sessionQuery` 内存缓存与 SQLite FTS5 全文检索索引
-7. 递归扫描并按引用计数清理孤立附件（支持多帧 `.zstd` / `.gz` 日志解压）、清空待上报 spool、删除会话目录
+7. 递归扫描并按引用计数清理孤立附件（覆盖 `$DSH_HOME/attachments/v1/` 持久化对象与文件别名目录及 `$DSH_HOME/cache/attachments`，自动处理只读文件权限、多帧 `.zstd` / `.gz` 日志解压与超大明文流式扫描）、加锁清空待上报 spool（含 `.sent-*` / `.draining-*` 分片）、删除会话目录
 8. 原子剔除 `dsh-context` 概览缓存对应项
 
 若遇文件锁占用或异常崩溃退出，会自动记录到 `pendingBurns` 并在后台重试或下次启动 DSH 时自动补删。
@@ -50,13 +51,15 @@
 
 ## 快速安装
 
-> 环境要求：Node.js `>= 20`，已安装 DeepSeek Harness (DSH)。
+> 环境要求：Node.js `>= 22.15`（多帧 `.zstd` 日志解压与自测依赖内置 `zlib.zstdDecompressSync`），已安装 DeepSeek Harness (DSH)。
 
 ```bash
 git clone https://github.com/wobuxcm/dsh-incognito.git
 cd dsh-incognito
 
 # 挂载到默认 DSH profile（自动读取 $DSH_HOME/profiles/${DSH_PROFILE:-desktop}）
+npm run mount
+# 或直接执行脚本：
 node scripts/mount-profile.mjs
 ```
 
@@ -64,21 +67,22 @@ node scripts/mount-profile.mjs
 
 ```bash
 # Linux / macOS
-DSH_HOME=/path/to/dsh-home DSH_PROFILE=desktop node scripts/mount-profile.mjs
+DSH_HOME=/path/to/dsh-home DSH_PROFILE=desktop npm run mount
 
 # Windows PowerShell
 $env:DSH_HOME = "C:\path\to\dsh-home"
-node scripts/mount-profile.mjs
+npm run mount
 ```
 
-挂载完成后**完全重启 DSH 进程**，即可在插件面板和对话右上角看到无痕模式按钮。
+挂载脚本仅复制 `package.json` `files` 白名单内的包文件（自动跳过未跟踪文件与 `.bak`/`.tmp` 临时文件），并原子写入目标 profile 的 `package.json`。挂载完成后**完全重启 DSH 进程**，即可在插件面板和对话右上角看到无痕模式按钮。
 
 常用维护命令：
 
 ```bash
-node scripts/mount-profile.mjs --force    # 修改源码后重新同步到 profile
-node scripts/mount-profile.mjs --status   # 查看当前挂载状态
-node scripts/mount-profile.mjs --unmount  # 从 profile 完整卸载并备份原目录
+npm run mount:force   # 或 node scripts/mount-profile.mjs --force    修改源码后重新同步到 profile
+npm run mount:status  # 或 node scripts/mount-profile.mjs --status   查看当前挂载状态
+npm run unmount       # 或 node scripts/mount-profile.mjs --unmount  从 profile 完整卸载并备份原目录
+node scripts/mount-profile.mjs --help                                查看完整参数与环境变量说明
 ```
 
 ---
@@ -122,7 +126,7 @@ node scripts/mount-profile.mjs --unmount  # 从 profile 完整卸载并备份原
 | 守卫 | 作用 |
 | --- | --- |
 | `helper` | 读取共享状态 `globalThis.__DSH_INCOGNITO__`（同时感知 `burned` 集合，阻断焚毁后迟到事件） |
-| `handshake` | 暴露运行时握手 `globalThis.__DSH_INCOGNITO_HOOK__`，供 `/incognito status` 校验补丁是否真正加载生效 |
+| `handshake` | 暴露 v2 运行时握手 `globalThis.__DSH_INCOGNITO_HOOK__`（加载时即导出静态 `guards` 集合），供 `/incognito status` 与前端告警校验补丁是否真正加载生效 |
 | `observe` | `writeMemory=off` 时在 spool 落盘前直接返回，零上报 |
 | `session-start`（惰性启动） | 延迟 `/session/start` 至首条非无痕观察/步进，彻底避免空白新会话在点无痕前就在共享记忆留下空会话 |
 | `session-created` | 仅在真正新建会话时触发 `maybeAutoEnable()`，绝不误标续接的旧会话 |
@@ -135,13 +139,13 @@ node scripts/mount-profile.mjs --unmount  # 从 profile 完整卸载并备份原
 使用方法：
 
 ```bash
-node scripts/patch-agentmemory.mjs --check               # 检查当前补丁状态
-node scripts/patch-agentmemory.mjs                       # 自动查找 dsh.mjs、备份并打补丁
-node scripts/patch-agentmemory.mjs --file /path/to/dsh.mjs  # 手动指定 dsh.mjs 路径
-node scripts/patch-agentmemory.mjs --restore             # 从 dsh.mjs.bak 完整还原
+npm run patch:check                                          # 或 node scripts/patch-agentmemory.mjs --check
+npm run patch:agentmemory                                    # 或 node scripts/patch-agentmemory.mjs
+node scripts/patch-agentmemory.mjs --file /path/to/dsh.mjs   # 手动指定 dsh.mjs 路径
+node scripts/patch-agentmemory.mjs --restore                 # 从 dsh.mjs.bak 完整还原
 ```
 
-> 升级 `@agentmemory/agentmemory` 后会覆盖 `dsh.mjs`，重新执行一次 `node scripts/patch-agentmemory.mjs` 并重启 DSH 即可。
+> 升级 `@agentmemory/agentmemory` 后会覆盖 `dsh.mjs`，重新执行一次 `npm run patch:agentmemory`（脚本会自动将旧版备份轮转归档为 `dsh.mjs.bak.prev-*` 并保存新版原件）并重启 DSH 即可。
 
 ---
 
@@ -149,13 +153,15 @@ node scripts/patch-agentmemory.mjs --restore             # 从 dsh.mjs.bak 完�
 
 ```bash
 # 静态包结构与清单校验
-node scripts/verify-package.mjs
+npm run verify
+# 或：node scripts/verify-package.mjs
 
 # Phase A：宿主插件、HTTP API、双插槽前端、可见性隔离与即时焚毁自测
-node scripts/selftest.mjs
+npm test
+# 或：node scripts/selftest.mjs
 
-# Phase A + Phase B：连同真实 AgentMemory dsh.mjs 钩子一起全量自测（63 项）
-AGENTMEMORY_HOOK=/path/to/agentmemory/dist/integrations/dsh.mjs node scripts/selftest.mjs
+# Phase A + Phase B：连同真实 AgentMemory dsh.mjs 钩子一起全量自测
+AGENTMEMORY_HOOK=/path/to/agentmemory/dist/integrations/dsh.mjs npm test
 ```
 
 ---
@@ -165,7 +171,7 @@ AGENTMEMORY_HOOK=/path/to/agentmemory/dist/integrations/dsh.mjs node scripts/sel
 ### 配置文件位置（均位于 `$DSH_HOME` 下）
 - `$DSH_HOME/incognito.config.json`：默认开关组合与 `autoEnableNewSessions` 的唯一真相源。
 - `$DSH_HOME/dsh-incognito/sessions.json`：活跃无痕会话与待焚毁队列（加文件锁防多进程覆盖；`sessions` 节不保存 `cwd` 或日志路径；损坏时自动备份并在 UI 显著告警）。
-- `$DSH_HOME/dsh-incognito/burn.log`：脱敏焚毁审计日志，仅记录时间戳、随机 `session=<id>`、清理项类别与状态码，**不含聊天内容、标题或敏感路径**（可随时手动删除）。
+- `$DSH_HOME/dsh-incognito/burn.log`：脱敏焚毁审计日志，仅记录时间戳、随机 `session=<id>`、清理项类别与状态码，**不含聊天内容、标题或敏感路径**（超过 1 MiB 时自动原子裁剪保留最新记录，亦可随时手动删除）。
 
 ### 明确边界
 1. **工作区文件不会被回滚**：阅后即焚只删除该会话的对话目录、索引、缓存与孤立附件；你在对话中让 AI 创建或修改的本地项目文件会被保留。

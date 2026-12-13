@@ -11,6 +11,7 @@
  *   node scripts/patch-agentmemory.mjs --check      report guard state only
  *   node scripts/patch-agentmemory.mjs --restore    restore the backup
  *   node scripts/patch-agentmemory.mjs --file PATH  target another copy
+ *   node scripts/patch-agentmemory.mjs --help       show usage and exit
  */
 
 import { execFileSync } from 'node:child_process'
@@ -64,7 +65,7 @@ const LEGACY_EAGER_SESSION_START = [
   '',
 ].join('\n')
 
-const LAZY_SESSION_START = [
+const LEGACY_LAZY_SESSION_START = [
   `\t\t\t// ${MARK} Defer /session/start until the first non-incognito observation or step.`,
   '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
   '\t\t\tcurrent.started = false;',
@@ -84,7 +85,36 @@ const LAZY_SESSION_START = [
   '',
 ].join('\n')
 
+const LAZY_SESSION_START = [
+  `\t\t\t// ${MARK} Defer /session/start until the first non-incognito observation or step (queue-checked).`,
+  '\t\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-start");',
+  '\t\t\tcurrent.started = false;',
+  '\t\t\tcurrent.ensureStarted = () => {',
+  '\t\t\t\tif (current.started || current.closing || incognitoOf(session.id)?.writeMemory === false) return;',
+  '\t\t\t\tcurrent.started = true;',
+  '\t\t\t\tenqueue(current, async () => {',
+  '\t\t\t\t\tif (incognitoOf(session.id)?.writeMemory === false) { current.started = false; return; }',
+  '\t\t\t\t\tcurrent.context = safe((await post("/session/start", {',
+  '\t\t\t\t\t\tsessionId: session.id,',
+  '\t\t\t\t\t\tcwd,',
+  '\t\t\t\t\t\tproject: current.project,',
+  '\t\t\t\t\t\tagentId: "dsh"',
+  '\t\t\t\t\t})).body.context);',
+  '\t\t\t\t});',
+  '\t\t\t\tcurrent.ready = current.tail;',
+  '\t\t\t};',
+  '',
+].join('\n')
+
 const LEGACY_OBSERVES = [
+  [
+    '\tfunction observe(session, state, event, hookType, data) {',
+    `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start).`,
+    '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("observe");',
+    '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+    '\t\tstate.ensureStarted?.();',
+    '',
+  ].join('\n'),
   [
     '\tfunction observe(session, state, event, hookType, data) {',
     `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write.`,
@@ -102,10 +132,26 @@ const LEGACY_OBSERVES = [
 
 const NEW_OBSERVE = [
   '\tfunction observe(session, state, event, hookType, data) {',
-  `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start).`,
+  `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start, queue-checked).`,
   '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("observe");',
   '\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
   '\t\tstate.ensureStarted?.();',
+  '',
+].join('\n')
+
+const OBSERVE_ENQUEUE_UNPATCHED = [
+  '\t\tenqueue(state, async () => {',
+  '\t\t\tif (await deliver(body) === "retry") appendSpool(url, eventId, body, "unreachable");',
+  '\t\t});',
+  '',
+].join('\n')
+
+const OBSERVE_ENQUEUE_PATCHED = [
+  '\t\tenqueue(state, async () => {',
+  '\t\t\tif (incognitoOf(session.id)?.writeMemory === false) return;',
+  '\t\t\tconst outcome = await deliver(body);',
+  '\t\t\tif (outcome === "retry" && incognitoOf(session.id)?.writeMemory !== false) appendSpool(url, eventId, body, "unreachable");',
+  '\t\t});',
   '',
 ].join('\n')
 
@@ -124,6 +170,7 @@ const LEGACY_SESSION_ENDS = [
 ]
 
 const LEGACY_EAGER_SESSION_STARTS = [
+  LEGACY_LAZY_SESSION_START,
   LEGACY_EAGER_SESSION_START,
   [
     `\t\t\t// ${MARK} A memory-write-off session never registers on the daemon.`,
@@ -177,6 +224,31 @@ const NEW_HELPER_BODY = [
 
 const LEGACY_HELPER_RE = /\t\/\/ \[dsh-incognito\] Shared per-session switch state,[^\n]*\n\tconst incognitoOf = \(id\) => \{\n[\s\S]*?\n\t\};\n|\t\/\/ \[dsh-incognito\] Shared per-session switch state,[^\n]*\n\tconst incognitoOf = [^\n]*;\n/u
 
+const LEGACY_PRE_STEPS = [
+  [
+    `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context.`,
+    '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("pre-step");',
+    '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
+    '\t\tconst decision = await next();',
+    '',
+  ].join('\n'),
+  [
+    `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context.`,
+    '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
+    '\t\tconst decision = await next();',
+    '',
+  ].join('\n'),
+]
+
+const NEW_PRE_STEP = [
+  `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context (post-await checked).`,
+  '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("pre-step");',
+  '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
+  '\t\tconst decision = await next();',
+  '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return decision;',
+  '',
+].join('\n')
+
 const SESSION_DISPOSED_BLOCK = [
   '\tctx.on("session/disposed", (session) => {',
   '\t\tdisposed.add(session);',
@@ -186,7 +258,7 @@ const SESSION_DISPOSED_BLOCK = [
   '',
 ].join('\n')
 
-const SESSION_ARCHIVED_BLOCK = [
+const LEGACY_SESSION_ARCHIVED_BLOCK = [
   `\t// ${MARK} End non-incognito sessions when archived in DSH workspace.`,
   '\tctx.on("workspace/session-archived", (request) => {',
   '\t\tconst id = request?.sessionId;',
@@ -199,6 +271,53 @@ const SESSION_ARCHIVED_BLOCK = [
   '',
 ].join('\n')
 
+const NEW_SESSION_DISPOSED_AND_ARCHIVED = [
+  `\t// ${MARK} End non-incognito sessions when archived in DSH workspace (deduped).`,
+  '\tconst endedByArchiveOrDispose = new Set();',
+  '\tconst markEnded = (id) => {',
+  '\t\tif (!id) return;',
+  '\t\tendedByArchiveOrDispose.delete(id);',
+  '\t\tendedByArchiveOrDispose.add(id);',
+  '\t\tif (endedByArchiveOrDispose.size > 2048) endedByArchiveOrDispose.delete(endedByArchiveOrDispose.values().next().value);',
+  '\t};',
+  '\tctx.on("session/disposed", (session) => {',
+  '\t\tdisposed.add(session);',
+  '\t\tconst state = states.get(session.id);',
+  '\t\tif (state) {',
+  '\t\t\tmarkEnded(session.id);',
+  '\t\t\tfinish(session.id, state);',
+  '\t\t}',
+  '\t});',
+  '\tctx.on("workspace/session-archived", (request) => {',
+  '\t\tconst id = request?.sessionId;',
+  '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-archived");',
+  '\t\tif (!id || incognitoOf(id)?.writeMemory === false) return;',
+  '\t\tconst state = states.get(id);',
+  '\t\tif (state) {',
+  '\t\t\tmarkEnded(id);',
+  '\t\t\tfinish(id, state);',
+  '\t\t} else if (!endedByArchiveOrDispose.has(id)) {',
+  '\t\t\tmarkEnded(id);',
+  '\t\t\tpost("/session/end", { sessionId: id }).catch(() => {});',
+  '\t\t}',
+  '\t}, { global: true });',
+  '',
+].join('\n')
+
+const LEGACY_HANDSHAKE_V1 = [
+  `\t// ${MARK} Runtime handshake`,
+  '\tglobalThis.__DSH_INCOGNITO_HOOK__ = { version: 1, active: new Set(), spoolDir: () => (typeof spoolDir === "function" ? spoolDir() : undefined) };',
+  '\tasync function post(path, body, signal) {',
+  '',
+].join('\n')
+
+const NEW_HANDSHAKE = [
+  `\t// ${MARK} Runtime handshake (v2)`,
+  '\tglobalThis.__DSH_INCOGNITO_HOOK__ = { version: 2, guards: new Set(["observe", "session-start", "session-end", "pre-step", "session-created", "pre-step-start", "spool-drain", "session-archived"]), active: new Set(), spoolDir: () => (typeof spoolDir === "function" ? spoolDir() : undefined) };',
+  '\tasync function post(path, body, signal) {',
+  '',
+].join('\n')
+
 const PATCHES = [
   {
     id: 'helper',
@@ -208,25 +327,29 @@ const PATCHES = [
   },
   {
     id: 'handshake',
-    marker: `\t// ${MARK} Runtime handshake`,
+    marker: `\t// ${MARK} Runtime handshake (v2)`,
     find: '\tasync function post(path, body, signal) {\n',
-    replace: [
-      `\t// ${MARK} Runtime handshake`,
-      '\tglobalThis.__DSH_INCOGNITO_HOOK__ = { version: 1, active: new Set(), spoolDir: () => (typeof spoolDir === "function" ? spoolDir() : undefined) };',
-      '\tasync function post(path, body, signal) {',
-      '',
-    ].join('\n'),
+    legacyFinds: [LEGACY_HANDSHAKE_V1],
+    replace: NEW_HANDSHAKE,
   },
   {
     id: 'observe',
-    marker: `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start).`,
+    marker: `\t\t// ${MARK} Memory-write-off sessions report nothing, before any spool write (lazy start, queue-checked).`,
     find: '\tfunction observe(session, state, event, hookType, data) {\n',
     replace: NEW_OBSERVE,
     legacyFinds: LEGACY_OBSERVES,
+    subPatches: [
+      {
+        scope: '\tfunction observe(session, state, event, hookType, data) {\n',
+        scopeEnd: '\n\t}',
+        find: OBSERVE_ENQUEUE_UNPATCHED,
+        replace: OBSERVE_ENQUEUE_PATCHED,
+      },
+    ],
   },
   {
     id: 'session-start',
-    marker: `\t\t\t// ${MARK} Defer /session/start until the first non-incognito observation or step.`,
+    marker: `\t\t\t// ${MARK} Defer /session/start until the first non-incognito observation or step (queue-checked).`,
     find: [
       '\t\t\tenqueue(current, async () => {',
       '\t\t\t\tcurrent.context = safe((await post("/session/start", {',
@@ -265,16 +388,25 @@ const PATCHES = [
   },
   {
     id: 'pre-step',
-    marker: `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context`,
+    marker: `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context (post-await checked).`,
     find: '\t\tconst decision = await next();\n',
     scope: '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {\n',
-    replace: [
-      `\t\t// ${MARK} Memory-in-off sessions receive no saved-memory context.`,
-      '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("pre-step");',
-      '\t\tif (incognitoOf(agent?.session?.id)?.injectMemory === false) return next();',
-      '\t\tconst decision = await next();',
-      '',
-    ].join('\n'),
+    replace: NEW_PRE_STEP,
+    legacyFinds: LEGACY_PRE_STEPS,
+    subPatches: [
+      {
+        scope: '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {\n',
+        scopeEnd: '\n\t});',
+        find: '\t\tif (signal.aborted || state.closing || closing) return decision;\n',
+        replace: '\t\tif (signal.aborted || state.closing || closing || incognitoOf(agent?.session?.id)?.injectMemory === false) return decision;\n',
+      },
+      {
+        scope: '\tctx.on("agent/pre-step", async ({ agent, signal }, next) => {\n',
+        scopeEnd: '\n\t});',
+        find: '\t\tif (signal.aborted || state.closing || closing || state.injected || !state.context) return decision;\n',
+        replace: '\t\tif (signal.aborted || state.closing || closing || state.injected || !state.context || incognitoOf(agent?.session?.id)?.injectMemory === false) return decision;\n',
+      },
+    ],
   },
   {
     id: 'pre-step-start',
@@ -296,20 +428,76 @@ const PATCHES = [
   },
   {
     id: 'session-archived',
-    marker: `\t// ${MARK} End non-incognito sessions when archived in DSH workspace.`,
+    marker: `\t// ${MARK} End non-incognito sessions when archived in DSH workspace (deduped).`,
     find: SESSION_DISPOSED_BLOCK,
-    replace: `${SESSION_DISPOSED_BLOCK}${SESSION_ARCHIVED_BLOCK}`,
+    legacyFinds: [`${SESSION_DISPOSED_BLOCK}${LEGACY_SESSION_ARCHIVED_BLOCK}`],
+    replace: NEW_SESSION_DISPOSED_AND_ARCHIVED,
   },
 ]
 
+const USAGE = [
+  '用法：node scripts/patch-agentmemory.mjs [选项]',
+  '',
+  '选项：',
+  '  (默认)          检查并写入/升级全部 10 处守卫（先备份原件）',
+  '  --check         仅检查守卫状态，不修改任何文件',
+  '  --restore       从同目录 .bak 备份还原原件',
+  '  --file <path>   指定目标 dsh.mjs 路径',
+  '  -h, --help      显示本帮助信息并退出',
+].join('\n')
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function renameWithRetry(src, dest, retries = 5) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rename(src, dest)
+      return
+    } catch (error) {
+      const code = error?.code
+      const retryable = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+      if (!retryable || attempt >= retries) throw error
+      await sleep(40 * attempt)
+    }
+  }
+}
+
 function parseArgs(argv) {
-  const options = { mode: 'apply', file: undefined }
+  const options = { mode: 'apply', file: undefined, help: false, error: undefined }
+  let explicitMode
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]
-    if (token === '--check') options.mode = 'check'
-    else if (token === '--restore') options.mode = 'restore'
-    else if (token === '--file') options.file = argv[(index += 1)]
+    if (token === '--help' || token === '-h') {
+      options.help = true
+    } else if (token === '--check' || token === '--restore') {
+      const nextMode = token === '--check' ? 'check' : 'restore'
+      if (explicitMode && explicitMode !== nextMode) {
+        options.error = '参数冲突：--check 与 --restore 不能同时使用。'
+        return options
+      }
+      explicitMode = nextMode
+      options.mode = nextMode
+    } else if (token === '--file') {
+      const nextToken = argv[index + 1]
+      if (!nextToken || nextToken.startsWith('-')) {
+        options.error = '--file 缺少有效路径参数。'
+        return options
+      }
+      options.file = nextToken
+      index += 1
+    } else if (token.startsWith('--file=')) {
+      const value = token.slice('--file='.length)
+      if (!value) {
+        options.error = '--file 缺少有效路径参数。'
+        return options
+      }
+      options.file = value
+    } else {
+      options.error = `未知参数：${token}`
+      return options
+    }
   }
+  if (options.help) options.mode = 'help'
   return options
 }
 
@@ -325,8 +513,20 @@ async function firstExisting() {
   }
   // Fallback: query `npm root -g` when static candidates did not match.
   try {
-    const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm'
-    const npmRoot = execFileSync(npmCmd, ['root', '-g'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 4000 }).trim()
+    const npmRoot = (
+      process.platform === 'win32'
+        ? execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm root -g'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 4000,
+            windowsHide: true,
+          })
+        : execFileSync('npm', ['root', '-g'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 4000,
+          })
+    ).trim()
     if (npmRoot) {
       const candidate = join(npmRoot, '@agentmemory', 'agentmemory', 'dist', 'integrations', 'dsh.mjs')
       await stat(candidate)
@@ -338,20 +538,52 @@ async function firstExisting() {
   return undefined
 }
 
-/** Locate one anchor (or legacy upgrade anchor), optionally scoped to an owner line. */
-function locateMatch(text, patch) {
-  const scoped = patch.scope ? text.indexOf(patch.scope) : 0
-  if (scoped < 0) return { at: -1, needle: patch.find, legacy: false }
-  const start = scoped + (patch.scope ? patch.scope.length : 0)
-  for (const legacyNeedle of patch.legacyFinds ?? (patch.legacyFind ? [patch.legacyFind] : [])) {
-    const legacyAt = text.indexOf(legacyNeedle, start)
-    if (legacyAt >= 0) return { at: legacyAt, needle: legacyNeedle, legacy: true }
-  }
-  return { at: text.indexOf(patch.find, start), needle: patch.find, legacy: false }
+function resolveScopeBounds(text, scope, scopeEnd = '\n\t});') {
+  if (!scope) return { start: 0, end: text.length }
+  const scoped = text.indexOf(scope)
+  if (scoped < 0) return undefined
+  const start = scoped + scope.length
+  const endIdx = text.indexOf(scopeEnd, start)
+  const end = endIdx >= 0 ? endIdx + 1 : text.length
+  return { start, end }
 }
 
-function locate(text, patch) {
-  return locateMatch(text, patch).at
+/** Locate one anchor (or legacy upgrade anchor), optionally scoped to an owner block. */
+function locateMatch(text, patch) {
+  const bounds = resolveScopeBounds(text, patch.scope, patch.scopeEnd)
+  if (!bounds) return { at: -1, needle: patch.find, legacy: false, bounds: undefined }
+  const region = text.slice(bounds.start, bounds.end)
+  for (const legacyNeedle of patch.legacyFinds ?? (patch.legacyFind ? [patch.legacyFind] : [])) {
+    const rel = region.indexOf(legacyNeedle)
+    if (rel >= 0) return { at: bounds.start + rel, needle: legacyNeedle, legacy: true, bounds }
+  }
+  const rel = region.indexOf(patch.find)
+  return { at: rel >= 0 ? bounds.start + rel : -1, needle: patch.find, legacy: false, bounds }
+}
+
+function checkSubPatches(text, patch) {
+  if (!patch.subPatches?.length) return { ok: true, missing: [] }
+  const missing = []
+  for (let i = 0; i < patch.subPatches.length; i += 1) {
+    const sub = patch.subPatches[i]
+    const spec = { ...sub, scope: sub.scope ?? patch.scope, scopeEnd: sub.scopeEnd ?? patch.scopeEnd }
+    const bounds = resolveScopeBounds(text, spec.scope, spec.scopeEnd)
+    if (!bounds) {
+      missing.push(`${patch.id}[${i}]:scope-missing`)
+      continue
+    }
+    const region = text.slice(bounds.start, bounds.end)
+    if (region.includes(sub.replace)) continue
+    const match = locateMatch(text, spec)
+    if (match.at < 0) {
+      missing.push(`${patch.id}[${i}]:anchor-missing`)
+      continue
+    }
+    if (countOccurrences(region, match.needle) !== 1) {
+      missing.push(`${patch.id}[${i}]:anchor-ambiguous`)
+    }
+  }
+  return { ok: missing.length === 0, missing }
 }
 
 function countOccurrences(text, needle) {
@@ -366,6 +598,16 @@ function countOccurrences(text, needle) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2))
+  if (options.error) {
+    console.error(options.error)
+    console.error(USAGE)
+    process.exitCode = 2
+    return
+  }
+  if (options.mode === 'help') {
+    console.log(USAGE)
+    return
+  }
   const file = options.file ? resolve(options.file) : await firstExisting()
   if (!file) {
     console.error('找不到 @agentmemory/agentmemory 的 dsh.mjs。用 --file 指定路径。')
@@ -401,15 +643,16 @@ async function main() {
       const ok = guarded(patch)
       if (ok) done += 1
       const match = locateMatch(text, patch)
+      const subOk = checkSubPatches(text, patch).ok
       const detail = ok
         ? '守卫已就位'
         : patch.id === 'helper' && hasLegacyHelper
           ? '需升级（升级 incognitoOf 支持 burned 会话拦截）'
           : patch.id === 'session-start' && hasLegacyAuto
             ? '需升级（移除 sessionState 内旧版 autoEnable）'
-            : match.legacy
-              ? '需升级（升级为惰性 /session/start 守卫）'
-              : (match.at >= 0 ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
+            : match.legacy && subOk
+              ? '需升级（旧版守卫，锚点在位）'
+              : (match.at >= 0 && subOk ? '未打补丁（锚点在位）' : '未打补丁（锚点已偏移）')
       console.log(`  ${ok ? '✔' : '✘'} ${patch.id.padEnd(16)} ${detail}`)
     }
     console.log(done === PATCHES.length ? '结论：守卫齐全。' : `结论：${done}/${PATCHES.length} 处守卫在位。`)
@@ -440,14 +683,44 @@ async function main() {
       continue
     }
     const found = next.slice(match.at, match.at + match.needle.length)
-    const searchRegion = patch.scope
-      ? next.slice(next.indexOf(patch.scope) + patch.scope.length, next.indexOf('\n\t});', next.indexOf(patch.scope)) + 1 || undefined)
-      : next
+    const searchRegion = next.slice(match.bounds.start, match.bounds.end)
     if (countOccurrences(searchRegion, found) !== 1) {
       missing.push(`${patch.id}:anchor-ambiguous`)
       continue
     }
-    next = next.slice(0, match.at) + patch.replace + next.slice(match.at + match.needle.length)
+    const subCheck = checkSubPatches(next, patch)
+    if (!subCheck.ok) {
+      missing.push(...subCheck.missing)
+      continue
+    }
+    let candidate = next.slice(0, match.at) + patch.replace + next.slice(match.at + match.needle.length)
+    let subFailed = false
+    for (let i = 0; i < (patch.subPatches?.length ?? 0); i += 1) {
+      const sub = patch.subPatches[i]
+      const spec = { ...sub, scope: sub.scope ?? patch.scope, scopeEnd: sub.scopeEnd ?? patch.scopeEnd }
+      const bounds = resolveScopeBounds(candidate, spec.scope, spec.scopeEnd)
+      if (!bounds) {
+        missing.push(`${patch.id}[${i}]:scope-missing`)
+        subFailed = true
+        break
+      }
+      const region = candidate.slice(bounds.start, bounds.end)
+      if (region.includes(sub.replace)) continue
+      const subMatch = locateMatch(candidate, spec)
+      if (subMatch.at < 0) {
+        missing.push(`${patch.id}[${i}]:anchor-missing`)
+        subFailed = true
+        break
+      }
+      if (countOccurrences(region, subMatch.needle) !== 1) {
+        missing.push(`${patch.id}[${i}]:anchor-ambiguous`)
+        subFailed = true
+        break
+      }
+      candidate = candidate.slice(0, subMatch.at) + sub.replace + candidate.slice(subMatch.at + subMatch.needle.length)
+    }
+    if (subFailed) continue
+    next = candidate
     applied += 1
   }
 
@@ -469,16 +742,39 @@ async function main() {
     return
   }
 
+  const isCleanUpstream = !text.includes(MARK)
+  let backupExists = false
   try {
     await stat(backup)
-    console.log(`备份已存在，保留原件：${backup}`)
+    backupExists = true
   } catch {
+    backupExists = false
+  }
+  if (!backupExists) {
     await copyFile(file, backup)
     console.log(`已备份：${backup}`)
+  } else if (isCleanUpstream) {
+    const [backupBytes, currentBytes] = await Promise.all([readFile(backup), readFile(file)])
+    if (backupBytes.equals(currentBytes)) {
+      console.log(`备份已存在且与当前原件一致，保留：${backup}`)
+    } else {
+      const archivedBackup = `${backup}.prev-${Date.now()}`
+      await renameWithRetry(backup, archivedBackup)
+      try {
+        await copyFile(file, backup)
+      } catch (error) {
+        await renameWithRetry(archivedBackup, backup).catch(() => {})
+        await unlink(tmpFile).catch(() => {})
+        throw error
+      }
+      console.log(`检测到新版未打补丁的原件：已将旧备份归档至 ${archivedBackup}，并备份新原件至 ${backup}`)
+    }
+  } else {
+    console.log(`备份已存在，保留原件：${backup}`)
   }
 
   try {
-    await rename(tmpFile, file)
+    await renameWithRetry(tmpFile, file)
   } catch (error) {
     await unlink(tmpFile).catch(() => {})
     throw error

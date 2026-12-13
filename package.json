@@ -4,7 +4,17 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=22.15"
+  },
+  "scripts": {
+    "test": "node scripts/selftest.mjs",
+    "verify": "node scripts/verify-package.mjs",
+    "mount": "node scripts/mount-profile.mjs",
+    "mount:force": "node scripts/mount-profile.mjs --force",
+    "mount:status": "node scripts/mount-profile.mjs --status",
+    "unmount": "node scripts/mount-profile.mjs --unmount",
+    "patch:agentmemory": "node scripts/patch-agentmemory.mjs",
+    "patch:check": "node scripts/patch-agentmemory.mjs --check"
   },
   "description": "Per-session incognito mode: memory in/out switches, visibility isolation, header UI, and local burn-after-read for DeepSeek Harness.",
   "keywords": [
