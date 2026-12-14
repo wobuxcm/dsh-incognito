@@ -3174,7 +3174,7 @@ function sendJsonResponse(response, statusCode, payload) {
   response.end(JSON.stringify(payload))
 }
 
-function allowIncognitoHttpRequest(ctx, hostCtx, request, response, trusted) {
+function allowIncognitoHttpRequest(ctx, hostCtx, request, response, trusted, peer) {
   const host = String(request?.headers?.host ?? '').trim()
   const hostname = authorityHostname(host)
   if (!host || !(isLoopbackHostname(hostname) || trusted.has(hostname))) {
@@ -3201,6 +3201,15 @@ function allowIncognitoHttpRequest(ctx, hostCtx, request, response, trusted) {
       sendJsonResponse(response, 403, { ok: false, error: 'cross-origin blocked' })
       return false
     }
+  }
+  // 新版 DSH 的 WebServer 已在路由分发前通过 webserver/authorize 完成鉴权并传入 peer；
+  // 直接消费该 peer 并校验 owner 权限，避免重复调用 conn.admit() 触发嵌套服务代理异常。
+  if (peer !== undefined) {
+    if (!peer || typeof peer !== 'object' || peer.principal?.kind !== 'owner') {
+      sendJsonResponse(response, 403, { ok: false, error: 'owner permission required' })
+      return false
+    }
+    return true
   }
   const conn = service(hostCtx, 'connection') ?? service(ctx, 'connection')
   if (conn && typeof conn.admit === 'function') {
@@ -3252,9 +3261,10 @@ function installHttpRoutes(ctx, ready) {
       const dispose = host.webServer.register({
         kind: 'prefix',
         path: '/dsh-incognito/api',
-        handler: async (request, response) => {
+        auth: 'required',
+        handler: async (request, response, peer) => {
           const trusted = hostTrustedSet(ctx, host, host.webServer)
-          if (!allowIncognitoHttpRequest(ctx, host, request, response, trusted)) return
+          if (!allowIncognitoHttpRequest(ctx, host, request, response, trusted, peer)) return
           await ready
           const method = String(request.method ?? 'GET').toUpperCase()
           let parsedUrl

@@ -2288,6 +2288,38 @@ await check('P0-3 HTTP API 强制 connection.admit 鉴权（401/403 owner 校验
     // 5) Malformed request.url -> HTTP 400 (must not throw)
     const badUrl = await invoke('GET', 'http://[::1')
     assert.equal(badUrl.statusCode, 400, '畸形 request.url 必须安全返回 400')
+
+    // 6) 新版 DSH WebServer 传入第 3 参数 peer 时，直接消费 peer 而不重复调用 conn.admit()
+    assert.equal(route.auth, 'required', 'HTTP API 路由必须显式声明 auth: required')
+    connServices.connection.admit = () => {
+      throw new TypeError("Cannot read properties of undefined (reading 'authenticate')")
+    }
+    const invokeWithPeer = async (method, url, peer, { headers = {}, body } = {}) => {
+      const chunks = body !== undefined ? [Buffer.from(JSON.stringify(body), 'utf8')] : []
+      const req = {
+        method,
+        url,
+        headers: { host: '127.0.0.1:43120', ...headers },
+        async *[Symbol.asyncIterator]() {
+          for (const c of chunks) yield c
+        },
+      }
+      let statusCode = 0
+      let raw = ''
+      const res = {
+        writeHead(code) { statusCode = code },
+        end(chunk) { if (chunk) raw += String(chunk) },
+      }
+      await route.handler(req, res, peer)
+      return { statusCode, data: raw ? JSON.parse(raw) : null }
+    }
+    const peerOwnerRes = await invokeWithPeer('GET', `/dsh-incognito/api/status?sessionId=${sessId}`, { principal: { kind: 'owner' } })
+    assert.equal(peerOwnerRes.statusCode, 200, 'WebServer 传入 owner peer 时应返回 200 且不重复调用 conn.admit()')
+    const peerViewerRes = await invokeWithPeer('GET', `/dsh-incognito/api/status?sessionId=${sessId}`, { principal: { kind: 'viewer' } })
+    assert.equal(peerViewerRes.statusCode, 403, 'WebServer 传入非 owner peer 时应返回 403')
+    assert.equal(peerViewerRes.data?.error, 'owner permission required', '非 owner peer 应返回 owner permission required')
+    const peerNullRes = await invokeWithPeer('GET', `/dsh-incognito/api/status?sessionId=${sessId}`, null)
+    assert.equal(peerNullRes.statusCode, 403, 'WebServer 传入 null peer 时应返回 403')
   } finally {
     globalThis.__DSH_INCOGNITO__.map.delete(sessId)
     await hostAuth.disposeAll()
