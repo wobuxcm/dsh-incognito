@@ -37,8 +37,9 @@ const NEW_HOOK_MARKERS = {
   handshake: '// [dsh-incognito] Runtime handshake (v2)',
   observe: '// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write (lazy start, queue-checked).',
   sessionStart: '// [dsh-incognito] Defer /session/start until the first non-incognito observation or step (queue-checked).',
+  sessionEnd: '// [dsh-incognito] Report /session/end whenever this session actually started on the daemon (queue-checked).',
   preStep: '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context (post-await checked).',
-  sessionArchived: '// [dsh-incognito] End non-incognito sessions when archived in DSH workspace (deduped).',
+  sessionArchived: '// [dsh-incognito] End started or non-incognito sessions when archived in DSH workspace (deduped).',
 }
 
 const PROJECT = '--C-Users-test-project--'
@@ -4086,6 +4087,68 @@ if (hookPath && existsSync(hookPath)) {
         v2FetchOverride = null
         process.removeListener('unhandledRejection', onUnhandled)
       }
+    })
+
+    await check('中途切无痕并焚毁/归档已启动会话：必须补发 /session/end（纯无痕仍零上报）', async () => {
+      // 1) Normal session starts -> mid-session incognito + burned -> disposed MUST send /session/end
+      const midIncog = sessionOf('session-v2-mid-incog-dispose')
+      globalThis.__DSH_INCOGNITO__.map.delete(midIncog.id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(midIncog.id)
+      v2Calls.length = 0
+      await memoryV2.emit('session/created', midIncog)
+      await memoryV2.emit('session/event', midIncog, {
+        seq: 1,
+        time: Date.now(),
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'normal first' }] },
+      })
+      await sleep(100)
+      assert.equal(v2Count('/session/start'), 1, '普通会话首条消息应触发 /session/start')
+      globalThis.__DSH_INCOGNITO__.map.set(midIncog.id, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+      globalThis.__DSH_INCOGNITO__.burned.add(midIncog.id)
+      await memoryV2.emit('session/disposed', midIncog)
+      await sleep(100)
+      assert.equal(v2Count('/session/end'), 1, '已启动会话中途切无痕并焚毁时必须补发 /session/end，否则会永久卡在进行中')
+      globalThis.__DSH_INCOGNITO__.map.delete(midIncog.id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(midIncog.id)
+
+      // 2) Normal session starts -> mid-session incognito -> archived MUST send /session/end
+      const midArch = sessionOf('session-v2-mid-incog-archive')
+      globalThis.__DSH_INCOGNITO__.map.delete(midArch.id)
+      globalThis.__DSH_INCOGNITO__.burned.delete(midArch.id)
+      v2Calls.length = 0
+      await memoryV2.emit('session/created', midArch)
+      await memoryV2.emit('session/event', midArch, {
+        seq: 1,
+        time: Date.now(),
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'normal before archive' }] },
+      })
+      await sleep(100)
+      globalThis.__DSH_INCOGNITO__.map.set(midArch.id, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+      await memoryV2.emit('workspace/session-archived', { sessionId: midArch.id })
+      await sleep(100)
+      assert.equal(v2Count('/session/end'), 1, '已启动会话中途切无痕后归档时必须补发 /session/end')
+      globalThis.__DSH_INCOGNITO__.map.delete(midArch.id)
+
+      // 3) Pure incognito session from start -> disposed & archived MUST NOT send /session/end
+      const pureIncog = sessionOf('session-v2-pure-incog-end')
+      globalThis.__DSH_INCOGNITO__.map.set(pureIncog.id, { injectMemory: false, writeMemory: false, burnAfterRead: true })
+      v2Calls.length = 0
+      await memoryV2.emit('session/created', pureIncog)
+      await memoryV2.emit('session/event', pureIncog, {
+        seq: 1,
+        time: Date.now(),
+        type: 'user/message',
+        data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'secret' }] },
+      })
+      await sleep(100)
+      await memoryV2.emit('session/disposed', pureIncog)
+      await memoryV2.emit('workspace/session-archived', { sessionId: pureIncog.id })
+      await sleep(100)
+      assert.equal(v2Count('/session/start'), 0, '纯无痕会话不应发 /session/start')
+      assert.equal(v2Count('/session/end'), 0, '纯无痕会话销毁/归档不应发 /session/end')
+      globalThis.__DSH_INCOGNITO__.map.delete(pureIncog.id)
     })
   } finally {
     globalThis.fetch = prevFetch

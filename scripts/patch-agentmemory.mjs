@@ -157,6 +157,12 @@ const OBSERVE_ENQUEUE_PATCHED = [
 
 const LEGACY_SESSION_ENDS = [
   [
+    `\t\t// ${MARK} A memory-write-off or never-started session never reports its end.`,
+    '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
+    '\t\tif (state.started && incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+    '',
+  ].join('\n'),
+  [
     `\t\t// ${MARK} A memory-write-off session never reports its end.`,
     '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
     '\t\tif (incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
@@ -188,9 +194,9 @@ const LEGACY_EAGER_SESSION_STARTS = [
 ]
 
 const NEW_SESSION_END = [
-  `\t\t// ${MARK} A memory-write-off or never-started session never reports its end.`,
+  `\t\t// ${MARK} Report /session/end whenever this session actually started on the daemon (queue-checked).`,
   '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-end");',
-  '\t\tif (state.started && incognitoOf(id)?.writeMemory !== false) enqueue(state, () => post("/session/end", { sessionId: id }));',
+  '\t\tenqueue(state, () => { if (state.started) return post("/session/end", { sessionId: id }); });',
   '',
 ].join('\n')
 
@@ -271,7 +277,7 @@ const LEGACY_SESSION_ARCHIVED_BLOCK = [
   '',
 ].join('\n')
 
-const NEW_SESSION_DISPOSED_AND_ARCHIVED = [
+const LEGACY_SESSION_DISPOSED_AND_ARCHIVED_V2 = [
   `\t// ${MARK} End non-incognito sessions when archived in DSH workspace (deduped).`,
   '\tconst endedByArchiveOrDispose = new Set();',
   '\tconst markEnded = (id) => {',
@@ -297,6 +303,39 @@ const NEW_SESSION_DISPOSED_AND_ARCHIVED = [
   '\t\t\tmarkEnded(id);',
   '\t\t\tfinish(id, state);',
   '\t\t} else if (!endedByArchiveOrDispose.has(id)) {',
+  '\t\t\tmarkEnded(id);',
+  '\t\t\tpost("/session/end", { sessionId: id }).catch(() => {});',
+  '\t\t}',
+  '\t}, { global: true });',
+  '',
+].join('\n')
+
+const NEW_SESSION_DISPOSED_AND_ARCHIVED = [
+  `\t// ${MARK} End started or non-incognito sessions when archived in DSH workspace (deduped).`,
+  '\tconst endedByArchiveOrDispose = new Set();',
+  '\tconst markEnded = (id) => {',
+  '\t\tif (!id) return;',
+  '\t\tendedByArchiveOrDispose.delete(id);',
+  '\t\tendedByArchiveOrDispose.add(id);',
+  '\t\tif (endedByArchiveOrDispose.size > 2048) endedByArchiveOrDispose.delete(endedByArchiveOrDispose.values().next().value);',
+  '\t};',
+  '\tctx.on("session/disposed", (session) => {',
+  '\t\tdisposed.add(session);',
+  '\t\tconst state = states.get(session.id);',
+  '\t\tif (state) {',
+  '\t\t\tmarkEnded(session.id);',
+  '\t\t\tfinish(session.id, state);',
+  '\t\t}',
+  '\t});',
+  '\tctx.on("workspace/session-archived", (request) => {',
+  '\t\tconst id = request?.sessionId;',
+  '\t\tif (globalThis.__DSH_INCOGNITO_HOOK__) (globalThis.__DSH_INCOGNITO_HOOK__.active ??= new Set()).add("session-archived");',
+  '\t\tif (!id) return;',
+  '\t\tconst state = states.get(id);',
+  '\t\tif (state) {',
+  '\t\t\tmarkEnded(id);',
+  '\t\t\tfinish(id, state);',
+  '\t\t} else if (incognitoOf(id)?.writeMemory !== false && !endedByArchiveOrDispose.has(id)) {',
   '\t\t\tmarkEnded(id);',
   '\t\t\tpost("/session/end", { sessionId: id }).catch(() => {});',
   '\t\t}',
@@ -381,7 +420,7 @@ const PATCHES = [
   },
   {
     id: 'session-end',
-    marker: `\t\t// ${MARK} A memory-write-off or never-started session never reports its end.`,
+    marker: `\t\t// ${MARK} Report /session/end whenever this session actually started on the daemon (queue-checked).`,
     find: '\t\tenqueue(state, () => post("/session/end", { sessionId: id }));\n',
     replace: NEW_SESSION_END,
     legacyFinds: LEGACY_SESSION_ENDS,
@@ -428,9 +467,9 @@ const PATCHES = [
   },
   {
     id: 'session-archived',
-    marker: `\t// ${MARK} End non-incognito sessions when archived in DSH workspace (deduped).`,
+    marker: `\t// ${MARK} End started or non-incognito sessions when archived in DSH workspace (deduped).`,
     find: SESSION_DISPOSED_BLOCK,
-    legacyFinds: [`${SESSION_DISPOSED_BLOCK}${LEGACY_SESSION_ARCHIVED_BLOCK}`],
+    legacyFinds: [LEGACY_SESSION_DISPOSED_AND_ARCHIVED_V2, `${SESSION_DISPOSED_BLOCK}${LEGACY_SESSION_ARCHIVED_BLOCK}`],
     replace: NEW_SESSION_DISPOSED_AND_ARCHIVED,
   },
 ]

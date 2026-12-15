@@ -1119,11 +1119,11 @@ const HOOK_MARKERS = [
   '// [dsh-incognito] Memory-write-off sessions report nothing, before any spool write (lazy start, queue-checked).',
   '// [dsh-incognito] Defer /session/start until the first non-incognito observation or step (queue-checked).',
   '// [dsh-incognito] Auto-enable only on genuinely new session creation',
-  '// [dsh-incognito] A memory-write-off or never-started session never reports its end.',
+  '// [dsh-incognito] Report /session/end whenever this session actually started on the daemon (queue-checked).',
   '// [dsh-incognito] Memory-in-off sessions receive no saved-memory context (post-await checked).',
   '// [dsh-incognito] Trigger lazy /session/start on first non-incognito agent step.',
   '// [dsh-incognito] Never drain spooled records belonging to write-off or burned sessions',
-  '// [dsh-incognito] End non-incognito sessions when archived in DSH workspace (deduped).',
+  '// [dsh-incognito] End started or non-incognito sessions when archived in DSH workspace (deduped).',
 ]
 /** Legacy buggy inline autoEnable snippet inside sessionState() that must be upgraded out. */
 const LEGACY_INLINE_AUTO_ENABLE = 'globalThis.__DSH_INCOGNITO__?.autoEnable === true'
